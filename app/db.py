@@ -17,7 +17,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Iterator
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 def now() -> str:
@@ -240,6 +240,83 @@ CREATE TABLE IF NOT EXISTS replacement_waits (
 CREATE UNIQUE INDEX IF NOT EXISTS one_open_replacement_wait
     ON replacement_waits(round_id, participant_id, position)
     WHERE resolved_at IS NULL;
+
+-- ---------------------------------------------------------------------------
+-- External-research collaborations (schema v2, additive only).
+--
+-- A collaboration binds one ended, summary-authorised round to one partner
+-- organisation.  Participants consent or withdraw individually; every
+-- accepted intent is persisted in consent_ops and queued in delivery_outbox
+-- before any network attempt, so an offline partner never loses an
+-- acceptance.  Pseudonyms are random per collaboration: stable inside it,
+-- unlinkable across collaborations.
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS partners (
+    id              TEXT PRIMARY KEY,
+    name            TEXT NOT NULL UNIQUE,
+    base_url        TEXT NOT NULL,
+    -- Outbound credential the studio presents to this partner's inbox.  It is
+    -- a client secret of the studio, not a hash: the studio must send it.
+    delivery_token  TEXT NOT NULL,
+    created_at      TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS collaborations (
+    id          TEXT PRIMARY KEY,
+    round_id    TEXT NOT NULL REFERENCES rounds(id) ON DELETE CASCADE,
+    partner_id  TEXT NOT NULL REFERENCES partners(id) ON DELETE RESTRICT,
+    label       TEXT NOT NULL,
+    created_by  TEXT NOT NULL,
+    created_at  TEXT NOT NULL,
+    UNIQUE (round_id, partner_id)
+);
+
+CREATE TABLE IF NOT EXISTS collaboration_participants (
+    collaboration_id  TEXT NOT NULL REFERENCES collaborations(id) ON DELETE CASCADE,
+    participant_id    TEXT NOT NULL REFERENCES participants(id) ON DELETE CASCADE,
+    pseudonym         TEXT NOT NULL,
+    created_at        TEXT NOT NULL,
+    PRIMARY KEY (collaboration_id, participant_id),
+    UNIQUE (collaboration_id, pseudonym)
+);
+
+CREATE TABLE IF NOT EXISTS consent_ops (
+    id                TEXT PRIMARY KEY,
+    collaboration_id  TEXT NOT NULL REFERENCES collaborations(id) ON DELETE CASCADE,
+    participant_id    TEXT NOT NULL REFERENCES participants(id) ON DELETE CASCADE,
+    seq               INTEGER NOT NULL,
+    request_id        TEXT NOT NULL,
+    op                TEXT NOT NULL CHECK (op IN ('consent', 'withdraw')),
+    -- Snapshot of exactly what was (or will be) sent for a consent: the
+    -- final blind scores as (formula number, value) pairs.  NULL for
+    -- withdrawals.  The studio owns the trial data; keeping the snapshot
+    -- here documents what left the building.
+    scores_json       TEXT,
+    accepted_at       TEXT NOT NULL,
+    delivered_at      TEXT,
+    delivery_outcome  TEXT,
+    UNIQUE (collaboration_id, participant_id, request_id),
+    UNIQUE (collaboration_id, participant_id, seq)
+);
+
+CREATE TABLE IF NOT EXISTS delivery_outbox (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    collaboration_id  TEXT NOT NULL REFERENCES collaborations(id) ON DELETE CASCADE,
+    kind              TEXT NOT NULL CHECK (kind IN ('announce', 'op')),
+    ref_id            TEXT,
+    message_json      TEXT NOT NULL,
+    created_at        TEXT NOT NULL,
+    delivered_at      TEXT,
+    delivery_outcome  TEXT,
+    attempts          INTEGER NOT NULL DEFAULT 0,
+    last_error        TEXT,
+    poisoned          INTEGER NOT NULL DEFAULT 0 CHECK (poisoned IN (0, 1))
+);
+
+CREATE INDEX IF NOT EXISTS outbox_pending
+    ON delivery_outbox(collaboration_id, id)
+    WHERE delivered_at IS NULL AND poisoned = 0;
 """
 
 

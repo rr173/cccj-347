@@ -5,9 +5,11 @@ from __future__ import annotations
 import logging
 import os
 import sqlite3
+from contextlib import asynccontextmanager
 
 from fastapi import APIRouter, Depends, FastAPI, Request
 
+from . import collaboration as collab_service
 from . import service
 from .auth import (
     Principal,
@@ -17,15 +19,19 @@ from .auth import (
     require_host,
 )
 from .db import connect, init_db
+from .delivery import DeliveryService, DeliveryWorker
 from .errors import ApiError, install_error_handlers
 from .models import (
     AllocateRequest,
     CloseRecordRequest,
+    CollaborationCreate,
     CupCreate,
     DeliverRequest,
     ForbiddenPairs,
     FormulaCreate,
+    IntentRequest,
     ParticipantSets,
+    PartnerCreate,
     ReplaceRequest,
     ReturnRequest,
     RevealRequest,
@@ -322,13 +328,172 @@ def submit_score(
 
 
 # ---------------------------------------------------------------------------
+# Custodian: partners and collaborations
+# ---------------------------------------------------------------------------
+
+
+@custodian_router.post("/partners", status_code=201)
+def create_partner(
+    body: PartnerCreate,
+    conn: sqlite3.Connection = Depends(get_db),
+    _: Principal = Depends(require_custodian),
+) -> dict:
+    return collab_service.create_partner(conn, body.name, body.base_url, body.delivery_token)
+
+
+@custodian_router.get("/partners")
+def list_partners(
+    conn: sqlite3.Connection = Depends(get_db),
+    _: Principal = Depends(require_custodian),
+) -> dict:
+    return {"partners": collab_service.list_partners(conn)}
+
+
+@custodian_router.post("/collaborations", status_code=201)
+def create_collaboration(
+    body: CollaborationCreate,
+    request: Request,
+    conn: sqlite3.Connection = Depends(get_db),
+    principal: Principal = Depends(require_custodian),
+) -> dict:
+    result = collab_service.create_collaboration(
+        conn, body.round_id, body.partner_id, body.label, principal.label
+    )
+    # Best effort: announce the collaboration immediately.  If the partner is
+    # unreachable the announcement stays queued and is retried later.
+    request.app.state.delivery.flush_collaboration(result["collaboration_id"])
+    return result
+
+
+@custodian_router.get("/collaborations")
+def list_collaborations(
+    conn: sqlite3.Connection = Depends(get_db),
+    _: Principal = Depends(require_custodian),
+) -> dict:
+    return {"collaborations": collab_service.list_collaborations_custodian(conn)}
+
+
+@custodian_router.get("/collaborations/{collaboration_id}")
+def get_collaboration(
+    collaboration_id: str,
+    conn: sqlite3.Connection = Depends(get_db),
+    _: Principal = Depends(require_custodian),
+) -> dict:
+    return collab_service.get_collaboration_custodian(conn, collaboration_id)
+
+
+@custodian_router.post("/deliveries/flush")
+def flush_deliveries(
+    request: Request,
+    _: Principal = Depends(require_custodian),
+) -> dict:
+    """Run one delivery pass over all pending outbox messages."""
+
+    return request.app.state.delivery.flush_once()
+
+
+# ---------------------------------------------------------------------------
+# Participant: own consent and delivery status
+# ---------------------------------------------------------------------------
+
+
+def _current_participant(
+    conn: sqlite3.Connection, principal: Principal
+) -> sqlite3.Row:
+    if principal.role != "participant":
+        raise ApiError(403, "forbidden", "This endpoint is for participants.")
+    return collab_service.participant_for_token(conn, principal.token_id)
+
+
+@participant_router.get("/collaborations")
+def my_collaborations(
+    conn: sqlite3.Connection = Depends(get_db),
+    principal: Principal = Depends(current_principal),
+) -> dict:
+    participant = _current_participant(conn, principal)
+    return {"collaborations": collab_service.list_collaborations_participant(conn, participant)}
+
+
+@participant_router.get("/collaborations/{collaboration_id}")
+def my_collaboration(
+    collaboration_id: str,
+    conn: sqlite3.Connection = Depends(get_db),
+    principal: Principal = Depends(current_principal),
+) -> dict:
+    participant = _current_participant(conn, principal)
+    return collab_service.get_collaboration_participant(conn, collaboration_id, participant)
+
+
+def _accept_and_deliver(
+    request: Request,
+    conn: sqlite3.Connection,
+    principal: Principal,
+    collaboration_id: str,
+    op: str,
+    request_id: str,
+) -> dict:
+    participant = _current_participant(conn, principal)
+    result = collab_service.accept_intent(
+        conn, collaboration_id, participant["id"], op, request_id
+    )
+    # Best effort: try to deliver right away.  The acceptance is already
+    # persisted; a failure here only means the partner confirms later.
+    request.app.state.delivery.flush_collaboration(collaboration_id)
+    return collab_service.acceptance_view(
+        conn, collaboration_id, participant["id"], request_id, result["replayed"]
+    )
+
+
+@participant_router.post("/collaborations/{collaboration_id}/consent")
+def consent(
+    collaboration_id: str,
+    body: IntentRequest,
+    request: Request,
+    conn: sqlite3.Connection = Depends(get_db),
+    principal: Principal = Depends(current_principal),
+) -> dict:
+    return _accept_and_deliver(
+        request, conn, principal, collaboration_id, "consent", body.request_id
+    )
+
+
+@participant_router.post("/collaborations/{collaboration_id}/withdraw")
+def withdraw(
+    collaboration_id: str,
+    body: IntentRequest,
+    request: Request,
+    conn: sqlite3.Connection = Depends(get_db),
+    principal: Principal = Depends(current_principal),
+) -> dict:
+    return _accept_and_deliver(
+        request, conn, principal, collaboration_id, "withdraw", body.request_id
+    )
+
+
+# ---------------------------------------------------------------------------
 # App factory
 # ---------------------------------------------------------------------------
 
 
-def create_app(db_path: str | None = None) -> FastAPI:
+def create_app(
+    db_path: str | None = None,
+    *,
+    delivery_worker: bool = False,
+    delivery_timeout: float | None = None,
+    worker_interval: float | None = None,
+) -> FastAPI:
     db_path = db_path or os.environ.get("TASTING_DB", "tasting.sqlite3")
     logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"))
+    timeout = (
+        delivery_timeout
+        if delivery_timeout is not None
+        else float(os.environ.get("DELIVERY_HTTP_TIMEOUT_SECONDS", "5"))
+    )
+    interval = (
+        worker_interval
+        if worker_interval is not None
+        else float(os.environ.get("DELIVERY_WORKER_INTERVAL_SECONDS", "2"))
+    )
 
     conn = connect(db_path)
     try:
@@ -336,16 +501,34 @@ def create_app(db_path: str | None = None) -> FastAPI:
     finally:
         conn.close()
 
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        worker = None
+        if delivery_worker:
+            worker = DeliveryWorker(app.state.delivery, interval)
+            worker.start()
+        try:
+            yield
+        finally:
+            if worker is not None:
+                worker.stop()
+
     app = FastAPI(
         title="Double-blind scent tasting",
-        version="1.0.0",
+        version="1.1.0",
         description=(
             "Custodian registers formulas and physical cups; host and participants "
             "only ever see blind codes.  Scores, delivery and replacement are "
-            "bound to physical cups with transactional guarantees."
+            "bound to physical cups with transactional guarantees.  Ended, "
+            "summary-authorised rounds can be registered to external research "
+            "partners; participants consent or withdraw individually and only "
+            "their final blind scores are delivered, under a per-collaboration "
+            "pseudonym."
         ),
+        lifespan=lifespan,
     )
     app.state.db_path = db_path
+    app.state.delivery = DeliveryService(db_path, timeout=timeout)
     install_error_handlers(app)
     app.include_router(custodian_router)
     app.include_router(host_router)
@@ -363,4 +546,9 @@ def create_app(db_path: str | None = None) -> FastAPI:
     return app
 
 
-app = create_app()
+# The worker is enabled by default for real deployments (uvicorn entry point);
+# tests construct their own app with the worker off and flush explicitly.
+app = create_app(
+    delivery_worker=os.environ.get("DELIVERY_WORKER_ENABLED", "1").lower()
+    not in ("0", "false", "no")
+)

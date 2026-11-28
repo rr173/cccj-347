@@ -93,3 +93,27 @@ class ScoreRequest(StrictModel):
     position: int = Field(ge=1)
     value: float = Field(ge=0, le=10)
     note: str | None = Field(default=None, max_length=1000)
+
+
+# -- collaboration inputs ---------------------------------------------------
+
+
+class PartnerCreate(StrictModel):
+    name: str = Field(min_length=1, max_length=120)
+    base_url: str = Field(min_length=1, max_length=300)
+    delivery_token: str = Field(min_length=1, max_length=300)
+
+
+class CollaborationCreate(StrictModel):
+    round_id: str
+    partner_id: str
+    label: str = Field(min_length=1, max_length=200)
+
+
+class IntentRequest(StrictModel):
+    """Participant consent/withdrawal.  ``request_id`` is caller-provided and
+    scopes idempotency to (collaboration, participant): retrying the same id
+    with the same operation replays the original acceptance; reusing the id
+    for the other operation is rejected."""
+
+    request_id: str = Field(min_length=1, max_length=128)

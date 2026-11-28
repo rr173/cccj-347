@@ -1,0 +1,11 @@
+INFO:     Started server process [2028]
+INFO:     Waiting for application startup.
+INFO:     Application startup complete.
+INFO:     Uvicorn running on http://127.0.0.1:8652 (Press CTRL+C to quit)
+INFO:     127.0.0.1:54108 - "POST /inbox/collaborations HTTP/1.1" 200 OK
+INFO:     127.0.0.1:54120 - "POST /inbox/deliveries HTTP/1.1" 200 OK
+INFO:     127.0.0.1:54134 - "GET /collaborations/7e517ca1c7ea417ebbfd4a612d80a109/results/S-F3A11C9971382889 HTTP/1.1" 200 OK
+INFO:     Shutting down
+INFO:     Waiting for application shutdown.
+INFO:     Application shutdown complete.
+INFO:     Finished server process [2028]
