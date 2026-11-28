@@ -1,0 +1,366 @@
+"""FastAPI application and HTTP surface."""
+
+from __future__ import annotations
+
+import logging
+import os
+import sqlite3
+
+from fastapi import APIRouter, Depends, FastAPI, Request
+
+from . import service
+from .auth import (
+    Principal,
+    current_principal,
+    get_db,
+    require_custodian,
+    require_host,
+)
+from .db import connect, init_db
+from .errors import ApiError, install_error_handlers
+from .models import (
+    AllocateRequest,
+    CloseRecordRequest,
+    CupCreate,
+    DeliverRequest,
+    ForbiddenPairs,
+    FormulaCreate,
+    ParticipantSets,
+    ReplaceRequest,
+    ReturnRequest,
+    RevealRequest,
+    RoundCreate,
+    ScoreRequest,
+)
+
+log = logging.getLogger("tasting")
+
+custodian_router = APIRouter(prefix="/custodian", tags=["custodian"])
+host_router = APIRouter(prefix="/host", tags=["host"])
+participant_router = APIRouter(prefix="/participant", tags=["participant"])
+
+
+# ---------------------------------------------------------------------------
+# Custodian: formulas and cups
+# ---------------------------------------------------------------------------
+
+
+@custodian_router.post("/formulas", status_code=201)
+def create_formula(
+    body: FormulaCreate,
+    conn: sqlite3.Connection = Depends(get_db),
+    _: Principal = Depends(require_custodian),
+) -> dict:
+    return service.create_formula(conn, body.name, body.description)
+
+
+@custodian_router.post("/cups", status_code=201)
+def register_cup(
+    body: CupCreate,
+    conn: sqlite3.Connection = Depends(get_db),
+    _: Principal = Depends(require_custodian),
+) -> dict:
+    return service.register_cup(conn, body.formula_id, body.note)
+
+
+@custodian_router.get("/cups")
+def list_cups(
+    conn: sqlite3.Connection = Depends(get_db),
+    _: Principal = Depends(require_custodian),
+) -> dict:
+    return {"cups": service.list_cups(conn)}
+
+
+# ---------------------------------------------------------------------------
+# Custodian: rounds and specifications
+# ---------------------------------------------------------------------------
+
+
+@custodian_router.post("/rounds", status_code=201)
+def create_round(
+    body: RoundCreate,
+    conn: sqlite3.Connection = Depends(get_db),
+    _: Principal = Depends(require_custodian),
+) -> dict:
+    return service.create_round(conn, body.name, body.participant_labels)
+
+
+@custodian_router.get("/rounds/{round_id}")
+def get_round(
+    round_id: str,
+    conn: sqlite3.Connection = Depends(get_db),
+    _: Principal = Depends(require_custodian),
+) -> dict:
+    return service.get_round_custodian(conn, round_id)
+
+
+@custodian_router.put("/rounds/{round_id}/sets")
+def set_sets(
+    round_id: str,
+    body: ParticipantSets,
+    conn: sqlite3.Connection = Depends(get_db),
+    _: Principal = Depends(require_custodian),
+) -> dict:
+    return service.set_participant_formulas(conn, round_id, body.sets)
+
+
+@custodian_router.put("/rounds/{round_id}/forbidden-pairs")
+def set_forbidden(
+    round_id: str,
+    body: ForbiddenPairs,
+    conn: sqlite3.Connection = Depends(get_db),
+    _: Principal = Depends(require_custodian),
+) -> dict:
+    return service.set_forbidden_pairs(
+        conn, round_id, body.global_pairs, body.by_participant
+    )
+
+
+@custodian_router.post("/rounds/{round_id}/plan", status_code=201)
+def create_plan(
+    round_id: str,
+    conn: sqlite3.Connection = Depends(get_db),
+    _: Principal = Depends(require_custodian),
+) -> dict:
+    return service.create_plan(conn, round_id, reorder=False)
+
+
+@custodian_router.post("/rounds/{round_id}/replan")
+def replan(
+    round_id: str,
+    conn: sqlite3.Connection = Depends(get_db),
+    _: Principal = Depends(require_custodian),
+) -> dict:
+    """Re-plan the un-delivered suffix; the delivered prefix is fixed."""
+
+    return service.create_plan(conn, round_id, reorder=True)
+
+
+@custodian_router.get("/rounds/{round_id}/plan")
+def get_plan(
+    round_id: str,
+    conn: sqlite3.Connection = Depends(get_db),
+    _: Principal = Depends(require_custodian),
+) -> dict:
+    return service.get_active_plan_custodian(conn, round_id)
+
+
+# ---------------------------------------------------------------------------
+# Custodian: reveal bookkeeping is host-facing, but summary authorisation is
+# custodian-only.
+# ---------------------------------------------------------------------------
+
+
+@custodian_router.post("/rounds/{round_id}/end")
+def end_round(
+    round_id: str,
+    conn: sqlite3.Connection = Depends(get_db),
+    _: Principal = Depends(require_custodian),
+) -> dict:
+    return service.end_round(conn, round_id)
+
+
+@custodian_router.post("/rounds/{round_id}/summary/authorize")
+def authorize_summary(
+    round_id: str,
+    conn: sqlite3.Connection = Depends(get_db),
+    principal: Principal = Depends(require_custodian),
+) -> dict:
+    return service.authorize_summary(conn, round_id, principal.label)
+
+
+@custodian_router.get("/rounds/{round_id}/summary")
+def get_summary(
+    round_id: str,
+    conn: sqlite3.Connection = Depends(get_db),
+    _: Principal = Depends(require_custodian),
+) -> dict:
+    return service.get_summary(conn, round_id)
+
+
+# ---------------------------------------------------------------------------
+# Host: planning sheet, cup preparation, delivery
+# ---------------------------------------------------------------------------
+
+
+@host_router.get("/rounds/{round_id}")
+def host_round(
+    round_id: str,
+    conn: sqlite3.Connection = Depends(get_db),
+    _: Principal = Depends(require_host),
+) -> dict:
+    return service.get_host_view(conn, round_id)
+
+
+@host_router.get("/rounds/{round_id}/participants/{participant_id}")
+def host_participant(
+    round_id: str,
+    participant_id: str,
+    conn: sqlite3.Connection = Depends(get_db),
+    _: Principal = Depends(require_host),
+) -> dict:
+    return service.get_host_participant_view(conn, round_id, participant_id)
+
+
+@host_router.post("/rounds/{round_id}/allocations")
+def allocate(
+    round_id: str,
+    body: AllocateRequest,
+    conn: sqlite3.Connection = Depends(get_db),
+    _: Principal = Depends(require_host),
+) -> dict:
+    return service.allocate_cups(conn, round_id, body.participant_id)
+
+
+@host_router.post("/rounds/{round_id}/deliveries")
+def deliver(
+    round_id: str,
+    body: DeliverRequest,
+    conn: sqlite3.Connection = Depends(get_db),
+    _: Principal = Depends(require_host),
+) -> dict:
+    return service.deliver_cup(
+        conn,
+        round_id,
+        body.participant_id,
+        body.position,
+        body.cup_serial,
+        body.confirm,
+    )
+
+
+@host_router.post("/rounds/{round_id}/returns")
+def return_cup(
+    round_id: str,
+    body: ReturnRequest,
+    conn: sqlite3.Connection = Depends(get_db),
+    _: Principal = Depends(require_host),
+) -> dict:
+    return service.return_cup(conn, round_id, body.participant_id, body.position)
+
+
+@host_router.post("/rounds/{round_id}/replacements")
+def replace_cup(
+    round_id: str,
+    body: ReplaceRequest,
+    conn: sqlite3.Connection = Depends(get_db),
+    _: Principal = Depends(require_host),
+) -> dict:
+    """Ask the system for another sealed cup of the same formula.
+
+    The request deliberately accepts no formula or cup identifier: the host
+    cannot steer the replacement to a chosen formula, and the response only
+    names the new cup serial and the unchanged blind code.
+    """
+
+    return service.replace_broken_cup(
+        conn, round_id, body.participant_id, body.position
+    )
+
+
+@host_router.post("/rounds/{round_id}/reveals")
+def record_reveal(
+    round_id: str,
+    body: RevealRequest,
+    conn: sqlite3.Connection = Depends(get_db),
+    _: Principal = Depends(require_host),
+) -> dict:
+    return service.record_reveal(conn, round_id, body.participant_id, body.position)
+
+
+@host_router.get("/rounds/{round_id}/summary")
+def blind_summary(
+    round_id: str,
+    conn: sqlite3.Connection = Depends(get_db),
+    _: Principal = Depends(require_host),
+) -> dict:
+    """Blind-code progress summary; formulas are never included."""
+
+    return service.get_blind_summary(conn, round_id)
+
+
+@host_router.post("/rounds/{round_id}/records/close")
+def close_record(
+    round_id: str,
+    body: CloseRecordRequest,
+    conn: sqlite3.Connection = Depends(get_db),
+    _: Principal = Depends(require_host),
+) -> dict:
+    return service.close_record(conn, round_id, body.participant_id)
+
+
+# ---------------------------------------------------------------------------
+# Participant
+# ---------------------------------------------------------------------------
+
+
+@participant_router.get("/rounds/{round_id}/me")
+def participant_me(
+    round_id: str,
+    conn: sqlite3.Connection = Depends(get_db),
+    principal: Principal = Depends(current_principal),
+) -> dict:
+    if principal.role != "participant":
+        raise ApiError(403, "forbidden", "This endpoint is for participants.")
+    participant = service._participant_id_for_token(conn, principal.token_id, round_id)
+    return service.get_participant_view(conn, round_id, participant["id"])
+
+
+@participant_router.post("/rounds/{round_id}/scores")
+def submit_score(
+    round_id: str,
+    body: ScoreRequest,
+    conn: sqlite3.Connection = Depends(get_db),
+    principal: Principal = Depends(current_principal),
+) -> dict:
+    if principal.role != "participant":
+        raise ApiError(403, "forbidden", "This endpoint is for participants.")
+    participant = service._participant_id_for_token(conn, principal.token_id, round_id)
+    return service.submit_score(
+        conn, round_id, participant["id"], body.position, body.value, body.note
+    )
+
+
+# ---------------------------------------------------------------------------
+# App factory
+# ---------------------------------------------------------------------------
+
+
+def create_app(db_path: str | None = None) -> FastAPI:
+    db_path = db_path or os.environ.get("TASTING_DB", "tasting.sqlite3")
+    logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"))
+
+    conn = connect(db_path)
+    try:
+        init_db(conn)
+    finally:
+        conn.close()
+
+    app = FastAPI(
+        title="Double-blind scent tasting",
+        version="1.0.0",
+        description=(
+            "Custodian registers formulas and physical cups; host and participants "
+            "only ever see blind codes.  Scores, delivery and replacement are "
+            "bound to physical cups with transactional guarantees."
+        ),
+    )
+    app.state.db_path = db_path
+    install_error_handlers(app)
+    app.include_router(custodian_router)
+    app.include_router(host_router)
+    app.include_router(participant_router)
+
+    @app.get("/health")
+    def health(request: Request) -> dict:
+        conn = connect(request.app.state.db_path)
+        try:
+            conn.execute("SELECT 1").fetchone()
+        finally:
+            conn.close()
+        return {"status": "ok"}
+
+    return app
+
+
+app = create_app()
