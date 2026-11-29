@@ -10,6 +10,7 @@ from contextlib import asynccontextmanager
 from fastapi import APIRouter, Depends, FastAPI, Request
 
 from . import collaboration as collab_service
+from . import recall as recall_service
 from . import service
 from .auth import (
     Principal,
@@ -26,12 +27,18 @@ from .models import (
     CloseRecordRequest,
     CollaborationCreate,
     CupCreate,
+    CupDestroy,
     DeliverRequest,
     ForbiddenPairs,
     FormulaCreate,
+    InboundLotCreate,
     IntentRequest,
     ParticipantSets,
     PartnerCreate,
+    PreparedBatchCreate,
+    RecallCreate,
+    RecallLift,
+    RecallSwapRequest,
     ReplaceRequest,
     ReturnRequest,
     RevealRequest,
@@ -66,7 +73,7 @@ def register_cup(
     conn: sqlite3.Connection = Depends(get_db),
     _: Principal = Depends(require_custodian),
 ) -> dict:
-    return service.register_cup(conn, body.formula_id, body.note)
+    return service.register_cup(conn, body.formula_id, body.note, body.prepared_batch_id)
 
 
 @custodian_router.get("/cups")
@@ -264,6 +271,34 @@ def replace_cup(
     )
 
 
+@host_router.post("/rounds/{round_id}/recall-swaps")
+def swap_recalled_cup(
+    round_id: str,
+    body: RecallSwapRequest,
+    conn: sqlite3.Connection = Depends(get_db),
+    _: Principal = Depends(require_host),
+) -> dict:
+    """Swap a recalled ready cup for a safe cup of the same formula.
+
+    The host supplies only the participant and position; the server resolves
+    the content.  If no safe cup remains the position waits.
+    """
+
+    return service.swap_recalled_cup(conn, round_id, body.participant_id, body.position)
+
+
+@host_router.get("/recall-actions")
+def host_recall_actions(
+    round_id: str | None = None,
+    conn: sqlite3.Connection = Depends(get_db),
+    _: Principal = Depends(require_host),
+) -> dict:
+    """Blind work list: cup serials, blind codes and positions to retrieve or
+    swap.  Never names a lot, batch or formula."""
+
+    return {"items": recall_service.host_recall_items(conn, round_id)}
+
+
 @host_router.post("/rounds/{round_id}/reveals")
 def record_reveal(
     round_id: str,
@@ -324,6 +359,114 @@ def submit_score(
     participant = service._participant_id_for_token(conn, principal.token_id, round_id)
     return service.submit_score(
         conn, round_id, participant["id"], body.position, body.value, body.note
+    )
+
+
+# ---------------------------------------------------------------------------
+# Custodian: inbound lots, prepared batches, recalls
+# ---------------------------------------------------------------------------
+
+
+@custodian_router.post("/inbound-lots", status_code=201)
+def register_inbound_lot(
+    body: InboundLotCreate,
+    conn: sqlite3.Connection = Depends(get_db),
+    principal: Principal = Depends(require_custodian),
+) -> dict:
+    return recall_service.register_inbound_lot(
+        conn,
+        body.lot_code,
+        body.material_name,
+        body.supplier,
+        body.received_at,
+        body.note,
+        principal.label,
+    )
+
+
+@custodian_router.get("/inbound-lots")
+def list_inbound_lots(
+    conn: sqlite3.Connection = Depends(get_db),
+    _: Principal = Depends(require_custodian),
+) -> dict:
+    return {"inbound_lots": recall_service.list_inbound_lots(conn)}
+
+
+@custodian_router.post("/prepared-batches", status_code=201)
+def register_prepared_batch(
+    body: PreparedBatchCreate,
+    conn: sqlite3.Connection = Depends(get_db),
+    principal: Principal = Depends(require_custodian),
+) -> dict:
+    return recall_service.register_prepared_batch(
+        conn, body.batch_code, body.formula_id, body.inputs, body.note, principal.label
+    )
+
+
+@custodian_router.get("/prepared-batches")
+def list_prepared_batches(
+    conn: sqlite3.Connection = Depends(get_db),
+    _: Principal = Depends(require_custodian),
+) -> dict:
+    return {"prepared_batches": recall_service.list_prepared_batches(conn)}
+
+
+@custodian_router.get("/prepared-batches/{batch_id}")
+def get_prepared_batch(
+    batch_id: str,
+    conn: sqlite3.Connection = Depends(get_db),
+    _: Principal = Depends(require_custodian),
+) -> dict:
+    return recall_service.get_prepared_batch(conn, batch_id)
+
+
+@custodian_router.post("/recalls", status_code=201)
+def create_recall(
+    body: RecallCreate,
+    conn: sqlite3.Connection = Depends(get_db),
+    principal: Principal = Depends(require_custodian),
+) -> dict:
+    return recall_service.create_recall(
+        conn, body.inbound_lot_id, body.reason, principal.label
+    )
+
+
+@custodian_router.get("/recalls")
+def list_recalls(
+    conn: sqlite3.Connection = Depends(get_db),
+    _: Principal = Depends(require_custodian),
+) -> dict:
+    return {"recalls": recall_service.list_recalls(conn)}
+
+
+@custodian_router.get("/recalls/{recall_no}")
+def get_recall(
+    recall_no: str,
+    conn: sqlite3.Connection = Depends(get_db),
+    _: Principal = Depends(require_custodian),
+) -> dict:
+    return recall_service.get_recall(conn, recall_no)
+
+
+@custodian_router.post("/recalls/{recall_no}/lift")
+def lift_recall(
+    recall_no: str,
+    body: RecallLift,
+    conn: sqlite3.Connection = Depends(get_db),
+    principal: Principal = Depends(require_custodian),
+) -> dict:
+    return recall_service.lift_recall(conn, recall_no, body.reason, principal.label)
+
+
+@custodian_router.post("/recalls/{recall_no}/destructions", status_code=201)
+def destroy_cup(
+    recall_no: str,
+    body: CupDestroy,
+    conn: sqlite3.Connection = Depends(get_db),
+    principal: Principal = Depends(require_custodian),
+) -> dict:
+    return recall_service.destroy_cup(
+        conn, recall_no, body.cup_serial, body.location, body.note, principal.label
     )
 
 
@@ -515,7 +658,7 @@ def create_app(
 
     app = FastAPI(
         title="Double-blind scent tasting",
-        version="1.1.0",
+        version="1.2.0",
         description=(
             "Custodian registers formulas and physical cups; host and participants "
             "only ever see blind codes.  Scores, delivery and replacement are "
@@ -523,7 +666,10 @@ def create_app(
             "summary-authorised rounds can be registered to external research "
             "partners; participants consent or withdraw individually and only "
             "their final blind scores are delivered, under a per-collaboration "
-            "pseudonym."
+            "pseudonym.  Inbound lots and prepared batches give every cup a "
+            "recipe lineage; an inbound-lot recall transitively stops all its "
+            "products, snapshots the affected hand-overs and tracks physical "
+            "return and destruction."
         ),
         lifespan=lifespan,
     )

@@ -31,6 +31,7 @@ class FormulaCreate(StrictModel):
 class CupCreate(StrictModel):
     formula_id: int
     note: str | None = Field(default=None, max_length=300)
+    prepared_batch_id: str | None = Field(default=None, max_length=64)
 
 
 class RoundCreate(StrictModel):
@@ -77,6 +78,17 @@ class ReplaceRequest(StrictModel):
     position: int = Field(ge=1)
 
 
+class RecallSwapRequest(StrictModel):
+    """Host asks for a safe same-formula cup at an unchanged position.
+
+    Like replacement, no lot, batch, formula or cup field is accepted: the
+    server resolves the content from the plan position.
+    """
+
+    participant_id: str
+    position: int = Field(ge=1)
+
+
 class RevealRequest(StrictModel):
     participant_id: str
     position: int = Field(ge=1)
@@ -117,3 +129,56 @@ class IntentRequest(StrictModel):
     for the other operation is rejected."""
 
     request_id: str = Field(min_length=1, max_length=128)
+
+
+# -- provenance and recall inputs (custodian) -------------------------------
+
+
+class InboundLotCreate(StrictModel):
+    lot_code: str = Field(min_length=1, max_length=120)
+    material_name: str = Field(min_length=1, max_length=120)
+    supplier: str | None = Field(default=None, max_length=200)
+    received_at: str | None = Field(default=None, max_length=64)
+    note: str | None = Field(default=None, max_length=500)
+
+
+class BatchInput(StrictModel):
+    kind: str
+    id: str = Field(min_length=1, max_length=64)
+    quantity: float | None = None
+
+    @field_validator("kind")
+    @classmethod
+    def _known_kind(cls, value: str) -> str:
+        if value not in ("inbound", "prepared"):
+            raise ValueError("kind must be 'inbound' or 'prepared'")
+        return value
+
+
+class PreparedBatchCreate(StrictModel):
+    batch_code: str = Field(min_length=1, max_length=120)
+    formula_id: int
+    inputs: list[BatchInput] = Field(min_length=1)
+    note: str | None = Field(default=None, max_length=500)
+
+
+class RecallCreate(StrictModel):
+    inbound_lot_id: str = Field(min_length=1, max_length=64)
+    reason: str | None = Field(default=None, max_length=500)
+
+
+class RecallLift(StrictModel):
+    reason: str | None = Field(default=None, max_length=500)
+
+
+class CupDestroy(StrictModel):
+    cup_serial: str = Field(min_length=1, max_length=64)
+    location: str | None = None
+    note: str | None = Field(default=None, max_length=500)
+
+    @field_validator("location")
+    @classmethod
+    def _known_location(cls, value: str | None) -> str | None:
+        if value is not None and value not in ("studio", "returned"):
+            raise ValueError("location must be 'studio' or 'returned'")
+        return value

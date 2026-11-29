@@ -25,6 +25,7 @@ from typing import Any, Iterable, Sequence
 
 from .db import blind_code, cup_serial, new_id, now, write_tx
 from .errors import ApiError
+from . import recall as recall_service
 from .planner import (
     MAX_FORMULAS_PER_ROUND,
     MAX_PARTICIPANTS,
@@ -176,6 +177,11 @@ def _position_public(conn: sqlite3.Connection, position: sqlite3.Row) -> dict:
         "AND resolved_at IS NULL",
         (position["round_id"], position["participant_id"], position["position"]),
     ).fetchone()
+    recall_waiting = conn.execute(
+        "SELECT 1 FROM recall_swap_waits WHERE round_id=? AND participant_id=? AND position=? "
+        "AND resolved_at IS NULL",
+        (position["round_id"], position["participant_id"], position["position"]),
+    ).fetchone()
     return {
         "position": position["position"],
         "blind_code": position["blind_code"],
@@ -184,7 +190,7 @@ def _position_public(conn: sqlite3.Connection, position: sqlite3.Row) -> dict:
         # True only when a broken cup could not be replaced and the position is
         # deliberately paused; a ready-but-undelivered cup is "cup_ready" in
         # the host view instead.
-        "awaiting_replacement_cup": bool(waiting) and not delivered,
+        "awaiting_replacement_cup": (bool(waiting) or bool(recall_waiting)) and not delivered,
     }
 
 
@@ -219,12 +225,23 @@ def create_formula(conn: sqlite3.Connection, name: str, description: str | None)
 
 
 def register_cup(
-    conn: sqlite3.Connection, formula_id: int, note: str | None
+    conn: sqlite3.Connection,
+    formula_id: int,
+    note: str | None,
+    prepared_batch_id: str | None = None,
 ) -> dict:
-    """Seal one physical cup with one formula.  Content cannot be changed."""
+    """Seal one physical cup with one formula.  Content cannot be changed.
+
+    If a prepared batch is named, the cup is permanently bound to it and the
+    batch's formula must be the cup's formula.  A cup sealed without a batch
+    has no source evidence and is treated as a manual-review item if a recall
+    is ever opened.
+    """
 
     with write_tx(conn):
         _custodian_formula_ids(conn, [formula_id], "cup")
+        if prepared_batch_id is not None:
+            recall_service.sealable_batch(conn, prepared_batch_id, formula_id)
         ts = now()
         serial = cup_serial()
         for _ in range(64):
@@ -234,9 +251,9 @@ def register_cup(
         else:
             raise ApiError(500, "internal_error", "Could not allocate a unique cup serial.")
         cur = conn.execute(
-            "INSERT INTO cups(serial, formula_id, sealed, sealed_at, status, note, created_at) "
-            "VALUES (?, ?, 1, ?, 'sealed', ?, ?)",
-            (serial, formula_id, ts, note, ts),
+            "INSERT INTO cups(serial, formula_id, sealed, sealed_at, status, note, created_at, "
+            "prepared_batch_id) VALUES (?, ?, 1, ?, 'sealed', ?, ?, ?)",
+            (serial, formula_id, ts, note, ts, prepared_batch_id),
         )
         cup_id = cur.lastrowid
     return {
@@ -244,6 +261,7 @@ def register_cup(
         "cup_serial": serial,
         "formula_id": formula_id,
         "status": "sealed",
+        "prepared_batch_id": prepared_batch_id,
     }
 
 
@@ -260,6 +278,18 @@ def list_cups(conn: sqlite3.Connection) -> list[dict]:
             "WHERE a.cup_id = ? AND a.status IN ('allocated','delivered')",
             (r["id"],),
         ).fetchone()
+        batch = None
+        if r["prepared_batch_id"]:
+            batch = conn.execute(
+                "SELECT batch_code FROM prepared_batches WHERE id=?",
+                (r["prepared_batch_id"],),
+            ).fetchone()
+        blocking = recall_service.cup_blocking_recall(conn, r["id"])
+        destruction = conn.execute(
+            "SELECT d.location, d.destroyed_at, rec.recall_no FROM cup_destroyals d "
+            "JOIN recalls rec ON rec.id = d.recall_id WHERE d.cup_id = ?",
+            (r["id"],),
+        ).fetchone()
         out.append(
             {
                 "cup_id": r["id"],
@@ -269,6 +299,16 @@ def list_cups(conn: sqlite3.Connection) -> list[dict]:
                 "status": r["status"],
                 "sealed_at": r["sealed_at"],
                 "note": r["note"],
+                "prepared_batch_id": r["prepared_batch_id"],
+                "prepared_batch_code": batch["batch_code"] if batch else None,
+                # True when the cup was sealed without source evidence.  Such
+                # a cup is never blocked automatically; a recall lists it for
+                # manual review instead.
+                "source_unverified": r["prepared_batch_id"] is None,
+                "blocked_by_recall_no": blocking["recall_no"] if blocking else None,
+                "destroyed_at": r["destroyed_at"],
+                "destroyed_location": destruction["location"] if destruction else None,
+                "destruction_recall_no": destruction["recall_no"] if destruction else None,
                 "active_allocation": dict(holder) if holder else None,
             }
         )
@@ -938,6 +978,12 @@ def _host_round(conn: sqlite3.Connection, round_id: str) -> dict:
                 ).fetchone()
                 entry["cup_ready"] = bool(alloc and alloc["status"] == "allocated")
                 entry["cup_delivered"] = bool(alloc and alloc["status"] == "delivered")
+                # Blind operational flag: this position holds a cup a recall
+                # stopped.  The host must swap it (not yet delivered) or
+                # retrieve it (in hand).  No lot, batch or formula is named.
+                entry["recall_action_required"] = bool(
+                    alloc and recall_service.cup_blocking_recall(conn, alloc["cup_id"])
+                )
                 positions.append(entry)
         payload["participants"].append({**_participant_public(p), "positions": positions})
     return payload
@@ -976,10 +1022,7 @@ def allocate_cups(conn: sqlite3.Connection, round_id: str, participant_id: str) 
             ).fetchone()
             if existing:
                 continue
-            cup = conn.execute(
-                "SELECT * FROM cups WHERE formula_id=? AND status='sealed' ORDER BY id LIMIT 1",
-                (pp["formula_id"],),
-            ).fetchone()
+            cup = recall_service.find_safe_sealed_cup(conn, pp["formula_id"])
             if cup is None:
                 continue
             cur = conn.execute(
@@ -991,6 +1034,11 @@ def allocate_cups(conn: sqlite3.Connection, round_id: str, participant_id: str) 
             conn.execute("UPDATE cups SET status='allocated' WHERE id=?", (cup["id"],))
             conn.execute(
                 "UPDATE replacement_waits SET resolved_at=? "
+                "WHERE round_id=? AND participant_id=? AND position=? AND resolved_at IS NULL",
+                (now(), round_id, participant_id, pp["position"]),
+            )
+            conn.execute(
+                "UPDATE recall_swap_waits SET resolved_at=? "
                 "WHERE round_id=? AND participant_id=? AND position=? AND resolved_at IS NULL",
                 (now(), round_id, participant_id, pp["position"]),
             )
@@ -1058,11 +1106,16 @@ def replace_broken_cup(
             "UPDATE allocations SET status='void', voided_at=?, void_reason='broken' WHERE id=?",
             (ts, current["id"]),
         )
-        conn.execute("UPDATE cups SET status='broken' WHERE id=?", (cup["id"],))
-        replacement = conn.execute(
-            "SELECT * FROM cups WHERE formula_id=? AND status='sealed' AND id != ? ORDER BY id LIMIT 1",
-            (pp["formula_id"], cup["id"]),
-        ).fetchone()
+        # A recalled cup is quarantined, not "broken": its material is still
+        # physically present and must be destroyed (or returned) under the
+        # recall.  Either way it leaves circulation here.
+        if recall_service.cup_blocking_recall(conn, cup["id"]) is not None:
+            conn.execute("UPDATE cups SET status='void' WHERE id=?", (cup["id"],))
+        else:
+            conn.execute("UPDATE cups SET status='broken' WHERE id=?", (cup["id"],))
+        replacement = recall_service.find_safe_sealed_cup(
+            conn, pp["formula_id"], exclude_cup_id=cup["id"]
+        )
         if replacement is None:
             outcome = "waiting"
             replacement_info = None
@@ -1102,10 +1155,138 @@ def replace_broken_cup(
         "blind_code": pp["blind_code"],
         "outcome": outcome,
         "replacement": replacement_info,
+        "recall_swap_required": recall_service.cup_blocking_recall(conn, cup["id"]) is not None,
         "host_view": get_host_participant_view(conn, round_id, participant_id),
     }
     names = _round_formula_names(conn, round_id)
     _assert_no_formula_leak(payload, names)
+    return payload
+
+
+def swap_recalled_cup(
+    conn: sqlite3.Connection, round_id: str, participant_id: str, position: int
+) -> dict:
+    """Swap a recalled ready-but-undelivered cup for a safe cup of the same
+    formula, keeping the blind code and the plan position.
+
+    The host names only the position.  If no safe same-formula sealed cup
+    exists the position waits (``outcome: "waiting"``) and the host must not
+    substitute different content; the original cup stays quarantined.
+    """
+
+    with write_tx(conn):
+        r = _round(conn, round_id)
+        _require_round_status(r, "planned", "running")
+        participant = _round_for_participant(conn, round_id, participant_id)
+        if participant["record_closed_at"]:
+            raise ApiError(409, "record_closed", "This participant's record is closed.")
+        plan = _active_plan(conn, round_id)
+        pp = _row(
+            conn.execute(
+                "SELECT * FROM plan_positions WHERE plan_id=? AND participant_id=? AND position=?",
+                (plan["id"], participant_id, position),
+            ).fetchone(),
+            "position",
+        )
+        if position <= participant["delivered_prefix"]:
+            raise ApiError(
+                409,
+                "already_delivered",
+                "This position was already handed over; use the return flow.",
+            )
+        current = conn.execute(
+            "SELECT * FROM allocations WHERE round_id=? AND participant_id=? AND position=? "
+            "AND status='allocated'",
+            (round_id, participant_id, position),
+        ).fetchone()
+        cup = None
+        if current is not None:
+            cup = conn.execute(
+                "SELECT * FROM cups WHERE id=?", (current["cup_id"],)
+            ).fetchone()
+        blocked = (
+            recall_service.cup_blocking_recall(conn, cup["id"]) if cup is not None else None
+        )
+        open_wait = conn.execute(
+            "SELECT * FROM recall_swap_waits WHERE round_id=? AND participant_id=? "
+            "AND position=? AND resolved_at IS NULL",
+            (round_id, participant_id, position),
+        ).fetchone()
+        if current is not None and blocked is None:
+            raise ApiError(
+                409,
+                "no_recalled_cup",
+                "This position does not hold a recalled cup to swap.",
+            )
+        if current is None and open_wait is None:
+            raise ApiError(
+                409,
+                "no_recalled_cup",
+                "This position does not hold a recalled cup to swap.",
+            )
+        ts = now()
+        if current is not None:
+            conn.execute(
+                "UPDATE allocations SET status='void', voided_at=?, void_reason='recall' "
+                "WHERE id=?",
+                (ts, current["id"]),
+            )
+        if cup is not None and blocked is not None:
+            conn.execute("UPDATE cups SET status='void' WHERE id=?", (cup["id"],))
+        replacement = recall_service.find_safe_sealed_cup(
+            conn, pp["formula_id"], require_source_verified=True
+        )
+        if replacement is None:
+            if current is not None:
+                conn.execute(
+                    "INSERT INTO recall_swap_waits(id, round_id, participant_id, position, "
+                    "recalled_cup_id, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                    (new_id(), round_id, participant_id, position, cup["id"], ts),
+                )
+            else:
+                # Already waiting from an earlier swap; nothing new to record.
+                pass
+            outcome = "waiting"
+            replacement_info = None
+        else:
+            conn.execute(
+                "INSERT INTO allocations(id, round_id, participant_id, position, cup_id, "
+                "plan_version, status, created_at) VALUES (?, ?, ?, ?, ?, ?, 'allocated', ?)",
+                (new_id(), round_id, participant_id, position, replacement["id"],
+                 plan["version"], ts),
+            )
+            conn.execute("UPDATE cups SET status='allocated' WHERE id=?", (replacement["id"],))
+            conn.execute(
+                "UPDATE replacement_waits SET resolved_at=? "
+                "WHERE round_id=? AND participant_id=? AND position=? AND resolved_at IS NULL",
+                (ts, round_id, participant_id, position),
+            )
+            conn.execute(
+                "UPDATE recall_swap_waits SET resolved_at=? "
+                "WHERE round_id=? AND participant_id=? AND position=? AND resolved_at IS NULL",
+                (ts, round_id, participant_id, position),
+            )
+            outcome = "swapped"
+            replacement_info = {
+                "position": pp["position"],
+                "blind_code": pp["blind_code"],
+                "cup_serial": replacement["serial"],
+            }
+        conn.execute(
+            "INSERT INTO app_events(round_id, kind, detail, actor, created_at) "
+            "VALUES (?, 'recall_swap', ?, 'host', ?)",
+            (round_id, f"position {position}: {outcome}", ts),
+        )
+    payload = {
+        "round_id": round_id,
+        "participant_id": participant_id,
+        "position": position,
+        "blind_code": pp["blind_code"],
+        "outcome": outcome,
+        "replacement": replacement_info,
+        "host_view": get_host_participant_view(conn, round_id, participant_id),
+    }
+    _assert_no_formula_leak(payload, _round_formula_names(conn, round_id))
     return payload
 
 
@@ -1175,6 +1356,16 @@ def deliver_cup(
                 409,
                 "cup_content_mismatch",
                 "The allocated cup does not match this plan position; re-allocate it.",
+            )
+        blocking = recall_service.cup_blocking_recall(conn, cup["id"])
+        if blocking is not None:
+            # The recall committed before this delivery's write lock: it must
+            # not be handed over.  Swap it for a safe same-formula cup first.
+            raise ApiError(
+                409,
+                "cup_recalled",
+                "This cup is under a recall and cannot be delivered.",
+                {"recall_no": blocking["recall_no"]},
             )
         if cup_serial is not None and cup_serial.strip().upper() != cup["serial"]:
             raise ApiError(
@@ -1250,9 +1441,13 @@ def get_host_participant_view(
             ).fetchone()
             if alloc and alloc["status"] == "allocated":
                 cup = conn.execute(
-                    "SELECT serial FROM cups WHERE id=?", (alloc["cup_id"],)
+                    "SELECT serial, id FROM cups WHERE id=?", (alloc["cup_id"],)
                 ).fetchone()
                 entry["cup_serial"] = cup["serial"] if cup else None
+            if alloc:
+                entry["recall_action_required"] = bool(
+                    recall_service.cup_blocking_recall(conn, alloc["cup_id"])
+                )
             positions.append(entry)
     return {
         "round_id": participant["round_id"],

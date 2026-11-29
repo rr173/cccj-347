@@ -172,6 +172,15 @@ uvicorn app.main:app --port 8000 &
 python examples/demo.py http://127.0.0.1:8000
 ```
 
+A provenance/recall walk-through (lots, batches, sealed cups, open recall,
+blocked mixing/delivery, blind host work list, waiting swap, destruction and
+lift) lives in `examples/demo_recall.py`:
+
+```bash
+uvicorn app.main:app --port 8000 &
+python examples/demo_recall.py http://127.0.0.1:8000
+```
+
 ## Authentication
 
 No accounts. Every caller presents `Authorization: Bearer <token>`; only
@@ -185,14 +194,135 @@ lifetime. Default demo tokens:
 | host | `host-demo-token` |
 | participant P01..P100 | `participant-demo-01` … `participant-demo-100` |
 
+## Provenance and recalls
+
+Every cup can be traced back through the material that filled it, and an
+inbound lot can be recalled with its whole downstream footprint stopped and
+its physical items tracked to disposal.
+
+### The model
+
+```
+inbound lot ──┐
+              ├──> prepared batch (one formula) ──> sealed cup ──> hand-over
+prepared  ────┘                                        │
+batch                                                  └── (optional bag)
+```
+
+* **Inbound lot** (保管员登记) — a raw-material delivery: `lot_code`,
+  `material_name`, supplier, received time.
+* **Prepared batch** (调制批次) — one formula, mixed from any number of inbound
+  lots and/or previously registered prepared batches.  The input list is
+  frozen at registration; the DB triggers reject any later update or delete
+  of a used source.  A batch may use another batch as input, so recall scope
+  is transitive.
+* **Cup provenance** (封杯来源) — sealing may name the prepared batch actually
+  used: `POST /custodian/cups {formula_id, prepared_batch_id}`.  The batch's
+  formula must equal the cup's formula.  Cups sealed without a batch (all
+  pre-upgrade cups, and any deliberately unprovenanced cup) have **no source
+  evidence**.
+
+### Recall lifecycle
+
+1. **Open** — `POST /custodian/recalls {inbound_lot_id, reason?}`.  Effective
+   immediately, in one write transaction, which:
+   * computes the transitive closure of derived prepared batches (with depth),
+   * snapshots every physical cup whose batch descends from the lot
+     (*affected*), plus every cup with no source evidence
+     (*unverified_no_source*, manual review only),
+   * snapshots every **actual hand-over** of those cups — including returned
+     cups and hand-overs from ended rounds — one row per (cup, serving), so
+     two different cups received by the same person remain distinct.
+2. **Stop** — while active, the recall's material cannot be used to mix a new
+   batch, to seal a cup, to prepare (allocate) a cup, or to confirm delivery.
+   One recall per lot may be active at a time.
+3. **Swap / retrieve** — the host gets a blind work list
+   (`GET /host/recall-actions[?round_id=]`) of cup serials, blind codes and
+   positions to retrieve from a participant or swap out of a ready position.
+   `POST /host/rounds/{id}/recall-swaps {participant_id, position}` resolves a
+   safe same-formula cup server-side (same blind code, new serial).  If no
+   confirmed-safe same-formula sealed cup exists, the position **waits**
+   (`outcome: "waiting"`) — the host cannot substitute different content.
+   The request accepts no lot/batch/formula/cup field.
+4. **Return** — the existing `POST /host/rounds/{id}/returns` flow brings a
+   cup back from a participant.  Returns are recorded on the serving, so a
+   recalled cup that has come back no longer counts as in-hand.
+5. **Destroy** — `POST /custodian/recalls/{recall_no}/destructions
+   {cup_serial, location?}` for a *confirmed affected* cup that is not in a
+   participant's hands.  `location` is `studio` or `returned` (defaults from
+   the cup's state).  Destruction is a property of the physical cup: a cup hit
+   by several recalls is destroyed **once**; repeating the request reports the
+   original record (`already_destroyed: true`).  Unverified (source-less) cups
+   can never be registered as confirmed affected.
+6. **Lift** — `POST /custodian/recalls/{recall_no}/lift {reason?}` for a false
+   alarm.  It releases only that recall; a cup still in another active
+   recall's scope stays stopped, and destroyed cups are never reissued.
+   Snapshot rows (scope, contacts) and the original hand-over, score and
+   disposal records are never deleted.
+
+### Concurrency: hand-over vs. recall
+
+Both operations take the same `BEGIN IMMEDIATE` write lock and stamp their
+commit order.  If the hand-over commits first, the recall's contact snapshot
+includes it; if the recall commits first, the delivery is refused
+(`409 cup_recalled`).  There is no window in which a recalled cup is handed
+over and missing from the contact list.
+
+### What each role sees
+
+| role | sees |
+| --- | --- |
+| custodian | lots, batches, formulas, full recall scope, contacts and disposal progress |
+| host | cup serials, blind codes, positions, `retrieve`/`swap` action — **no** lot, batch or formula |
+| participant | nothing new; a cup they hold is simply returned or replaced |
+
+The host work list is served through the same leak guard as the other blind
+views; it has no `formula*`, `batch*` or `lot*` key and never contains a
+formula name.
+
+### Recall endpoints
+
+| endpoint | role | purpose |
+| --- | --- | --- |
+| `POST /custodian/inbound-lots` `{lot_code, material_name, supplier?, received_at?, note?}` | custodian | register an inbound lot |
+| `GET /custodian/inbound-lots` | custodian | list lots and their active recall |
+| `POST /custodian/prepared-batches` `{batch_code, formula_id, inputs:[{kind, id, quantity?}], note?}` | custodian | register a batch; `kind` is `inbound` or `prepared` |
+| `GET /custodian/prepared-batches[ /{id}]` | custodian | list/inspect batches, inputs and any blocking recall |
+| `POST /custodian/recalls` `{inbound_lot_id, reason?}` | custodian | open a recall (201) |
+| `GET /custodian/recalls` | custodian | summaries and progress |
+| `GET /custodian/recalls/{recall_no}` | custodian | full scope, contacts and physical disposal |
+| `POST /custodian/recalls/{recall_no}/lift` `{reason?}` | custodian | lift this recall only |
+| `POST /custodian/recalls/{recall_no}/destructions` `{cup_serial, location?, note?}` | custodian | register a confirmed-affected cup destroyed (201) |
+| `GET /host/recall-actions[?round_id=]` | host | blind retrieve/swap work list |
+| `POST /host/rounds/{id}/recall-swaps` `{participant_id, position}` | host | swap a ready recalled cup for a safe same-formula one, or wait |
+
+`GET /custodian/recalls/{recall_no}` returns `derived_batches`,
+`affected_cups`, `unverified_cups`, `contacts`, `affected_contacts`,
+`unverified_contacts` and a `progress` block
+(`affected_total/destroyed/outstanding/with_participant/in_studio`,
+`unverified_*`).  It is readable after a restart and after the recall is
+lifted, so an unfinished retrieval or disposal can be resumed later.
+
+### Upgrade
+
+Schema v3 is additive and idempotent: new tables plus four nullable columns on
+`cups`, added by `ALTER TABLE` when an older file is opened.  Pre-existing
+cups simply have no source evidence, every original trial and collaboration
+flow keeps working, and a recall lists the legacy cups under
+`unverified_cups` / `unverified_contacts` for manual review instead of
+guessing.  The recorded `user_version` stays 2 so older readers still work.
+
 ## Endpoints
 
 ### Custodian — formulas and cups
 
 * `POST /custodian/formulas` `{name, description?}`
-* `POST /custodian/cups` `{formula_id, note?}` — seals one physical cup; its
-  content is immutable (a DB trigger rejects any update to serial/formula).
-* `GET /custodian/cups` — cup serial, formula, status, active allocation.
+* `POST /custodian/cups` `{formula_id, note?, prepared_batch_id?}` — seals one
+  physical cup; its content is immutable (a DB trigger rejects any update to
+  serial/formula).  `prepared_batch_id` optionally binds the cup to the batch
+  actually used (see *Provenance and recalls*).
+* `GET /custodian/cups` — cup serial, formula, status, active allocation,
+  prepared batch, `source_unverified` and the active recall (if any) blocking it.
 
 ### Custodian — round, sets, adjacency, plan
 
@@ -316,3 +446,12 @@ only), pseudonym unlinkability, erasure semantics on the partner, the
 sequence guard against late duplicates, the v1→v2 upgrade, and end-to-end
 delivery over real HTTP including the lost-confirmation/restart recovery
 scenario.
+
+`tests/test_recall.py` covers the provenance/recall path: lot and batch
+validation, immutability of used sources (also for direct DB writers),
+transitive recall scope, per-hand-over contact lists (returned history, ended
+rounds, same person with two cups), blocking of mixing/sealing/preparation/
+delivery, the blind host work list, swap-and-wait semantics, the
+delivery-vs-recall commit ordering race, return-gated destruction, multi-recall
+"destroy once" and selective lift, source-less cups as manual review only, the
+pre-v3 upgrade, and restart-resumed disposal.

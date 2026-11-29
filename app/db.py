@@ -17,6 +17,12 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Iterator
 
+# Collaboration shipped as schema v2.  The provenance/recall extension
+# (schema v3) is purely additive -- new tables plus one nullable column on
+# ``cups`` -- so the recorded user_version stays 2: an older reader can still
+# open the file and every pre-existing flow is untouched.  The absence of a
+# value in ``cups.prepared_batch_id`` is itself the "no source evidence" mark
+# for cups sealed before this extension.
 SCHEMA_VERSION = 2
 
 
@@ -73,7 +79,17 @@ CREATE TABLE IF NOT EXISTS cups (
     note        TEXT,
     status      TEXT NOT NULL DEFAULT 'sealed'
                 CHECK (status IN ('sealed', 'allocated', 'delivered', 'returned', 'broken', 'void')),
-    created_at  TEXT NOT NULL
+    created_at  TEXT NOT NULL,
+    -- Schema v3 (additive): the prepared batch actually used to fill this cup.
+    -- NULL means "no source evidence" -- either sealed before provenance was
+    -- recorded or sealed without a batch.  Such a cup is never classified as
+    -- confirmed-affected or confirmed-unrelated; it is listed for manual review
+    -- when a recall is opened.  Existing databases gain these columns through
+    -- ``_migrate_additive`` below.
+    prepared_batch_id TEXT,
+    destroyed_at      TEXT,
+    destroyed_by      TEXT,
+    destroyed_recall_id TEXT
 );
 
 CREATE TRIGGER IF NOT EXISTS cups_content_immutable
@@ -241,6 +257,24 @@ CREATE UNIQUE INDEX IF NOT EXISTS one_open_replacement_wait
     ON replacement_waits(round_id, participant_id, position)
     WHERE resolved_at IS NULL;
 
+-- A host asked to swap a recalled, ready cup but no safe same-formula cup was
+-- available.  Kept separate from ``replacement_waits`` so the position can be
+-- resolved either by another swap request or by an ordinary allocation, and
+-- so the waiting state survives a restart.
+CREATE TABLE IF NOT EXISTS recall_swap_waits (
+    id              TEXT PRIMARY KEY,
+    round_id        TEXT NOT NULL REFERENCES rounds(id) ON DELETE CASCADE,
+    participant_id  TEXT NOT NULL REFERENCES participants(id) ON DELETE CASCADE,
+    position        INTEGER NOT NULL,
+    recalled_cup_id INTEGER NOT NULL REFERENCES cups(id) ON DELETE RESTRICT,
+    created_at      TEXT NOT NULL,
+    resolved_at     TEXT
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS one_open_recall_swap_wait
+    ON recall_swap_waits(round_id, participant_id, position)
+    WHERE resolved_at IS NULL;
+
 -- ---------------------------------------------------------------------------
 -- External-research collaborations (schema v2, additive only).
 --
@@ -317,6 +351,212 @@ CREATE TABLE IF NOT EXISTS delivery_outbox (
 CREATE INDEX IF NOT EXISTS outbox_pending
     ON delivery_outbox(collaboration_id, id)
     WHERE delivered_at IS NULL AND poisoned = 0;
+
+-- ---------------------------------------------------------------------------
+-- Provenance and recall (schema v3, additive only).
+--
+-- Inbound lots are raw material deliveries.  A prepared batch mixes inbound
+-- lots and/or previously registered prepared batches and yields exactly one
+-- formula.  Sealing a cup records the prepared batch actually used, so every
+-- physical cup has a recipe lineage (or explicitly has none).
+--
+-- A recall is opened on one inbound lot.  Its scope -- the transitively
+-- derived batches, every cup filled from them, and the actual hand-overs of
+-- those cups -- is snapshotted when the recall becomes effective, in the same
+-- write transaction that blocks further use.  Snapshot rows are never deleted
+-- when the recall is lifted or a cup destroyed: they are the audit trail.
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS inbound_lots (
+    id              TEXT PRIMARY KEY,
+    lot_code        TEXT NOT NULL UNIQUE,
+    material_name   TEXT NOT NULL,
+    supplier        TEXT,
+    received_at     TEXT NOT NULL,
+    note            TEXT,
+    created_by      TEXT NOT NULL,
+    created_at      TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS prepared_batches (
+    id              TEXT PRIMARY KEY,
+    batch_code      TEXT NOT NULL UNIQUE,
+    formula_id      INTEGER NOT NULL REFERENCES formulas(id) ON DELETE RESTRICT,
+    note            TEXT,
+    created_by      TEXT NOT NULL,
+    created_at      TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS batch_inputs (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch_id        TEXT NOT NULL REFERENCES prepared_batches(id) ON DELETE RESTRICT,
+    kind            TEXT NOT NULL CHECK (kind IN ('inbound', 'prepared')),
+    inbound_lot_id  TEXT REFERENCES inbound_lots(id) ON DELETE RESTRICT,
+    source_batch_id TEXT REFERENCES prepared_batches(id) ON DELETE RESTRICT,
+    quantity        REAL,
+    created_at      TEXT NOT NULL,
+    CHECK (
+        (kind = 'inbound' AND inbound_lot_id IS NOT NULL AND source_batch_id IS NULL)
+        OR
+        (kind = 'prepared' AND source_batch_id IS NOT NULL AND inbound_lot_id IS NULL)
+    )
+);
+
+CREATE INDEX IF NOT EXISTS batch_inputs_lot ON batch_inputs(inbound_lot_id);
+CREATE INDEX IF NOT EXISTS batch_inputs_source ON batch_inputs(source_batch_id);
+
+CREATE TABLE IF NOT EXISTS recalls (
+    id              TEXT PRIMARY KEY,
+    recall_no       TEXT NOT NULL UNIQUE,
+    inbound_lot_id  TEXT NOT NULL REFERENCES inbound_lots(id) ON DELETE RESTRICT,
+    status          TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'lifted')),
+    reason          TEXT,
+    created_by      TEXT NOT NULL,
+    created_at      TEXT NOT NULL,
+    snapshot_at     TEXT NOT NULL,
+    lifted_by       TEXT,
+    lifted_at       TEXT,
+    lift_reason     TEXT
+);
+
+CREATE INDEX IF NOT EXISTS recalls_active_lot ON recalls(inbound_lot_id, status);
+
+-- Transitively derived prepared batches, captured at recall effectiveness.
+CREATE TABLE IF NOT EXISTS recall_batches (
+    recall_id       TEXT NOT NULL REFERENCES recalls(id) ON DELETE CASCADE,
+    batch_id        TEXT NOT NULL REFERENCES prepared_batches(id) ON DELETE RESTRICT,
+    depth           INTEGER NOT NULL,
+    PRIMARY KEY (recall_id, batch_id)
+);
+
+-- Every physical cup in scope at recall effectiveness.  ``classification`` is
+-- 'affected' for a cup whose prepared batch descends from the recalled lot,
+-- and 'unverified_no_source' for a cup sealed without source evidence (all
+-- pre-upgrade cups).  The latter is never called affected or unrelated; it is
+-- a manual-review item.
+CREATE TABLE IF NOT EXISTS recall_cups (
+    recall_id            TEXT NOT NULL REFERENCES recalls(id) ON DELETE CASCADE,
+    cup_id               INTEGER NOT NULL REFERENCES cups(id) ON DELETE RESTRICT,
+    classification       TEXT NOT NULL
+                         CHECK (classification IN ('affected', 'unverified_no_source')),
+    cup_serial           TEXT NOT NULL,
+    prepared_batch_id    TEXT,
+    cup_status_at_snapshot TEXT NOT NULL,
+    destroyed_at_snapshot  TEXT,
+    PRIMARY KEY (recall_id, cup_id)
+);
+
+CREATE INDEX IF NOT EXISTS recall_cups_cup ON recall_cups(cup_id);
+
+-- Actual hand-overs of cups in scope, captured at recall effectiveness.
+-- One row per serving, so the same person receiving two different cups is
+-- two rows.  Returned cups and ended rounds stay in the history.
+CREATE TABLE IF NOT EXISTS recall_contacts (
+    id                   TEXT PRIMARY KEY,
+    recall_id            TEXT NOT NULL REFERENCES recalls(id) ON DELETE CASCADE,
+    cup_id               INTEGER NOT NULL REFERENCES cups(id) ON DELETE RESTRICT,
+    serving_id           TEXT NOT NULL REFERENCES servings(id) ON DELETE RESTRICT,
+    round_id             TEXT NOT NULL REFERENCES rounds(id) ON DELETE RESTRICT,
+    participant_id       TEXT NOT NULL REFERENCES participants(id) ON DELETE RESTRICT,
+    position             INTEGER NOT NULL,
+    blind_code           TEXT,
+    cup_serial           TEXT NOT NULL,
+    handed_at            TEXT NOT NULL,
+    returned_at_snapshot TEXT,
+    classification       TEXT NOT NULL
+                         CHECK (classification IN ('affected', 'unverified_no_source')),
+    created_at           TEXT NOT NULL,
+    UNIQUE (recall_id, serving_id)
+);
+
+CREATE INDEX IF NOT EXISTS recall_contacts_recall ON recall_contacts(recall_id, participant_id);
+
+-- Physical destruction is a property of the cup, not of one recall: a cup hit
+-- by several recalls is recovered and destroyed once.  ``recall_id`` only
+-- records which recall's disposal action registered it.
+CREATE TABLE IF NOT EXISTS cup_destroyals (
+    cup_id          INTEGER PRIMARY KEY REFERENCES cups(id) ON DELETE RESTRICT,
+    recall_id       TEXT NOT NULL REFERENCES recalls(id) ON DELETE RESTRICT,
+    destroyed_at    TEXT NOT NULL,
+    destroyed_by    TEXT NOT NULL,
+    location        TEXT NOT NULL CHECK (location IN ('studio', 'returned')),
+    note            TEXT
+);
+
+-- Immutability: a source that has been used by a batch or a cup can never be
+-- rewritten afterwards.  There is no API to edit these rows; the triggers make
+-- the rule hold even for a direct database writer.
+CREATE TRIGGER IF NOT EXISTS batch_inputs_no_update
+BEFORE UPDATE ON batch_inputs
+BEGIN
+    SELECT RAISE(ABORT, 'batch inputs are immutable');
+END;
+
+CREATE TRIGGER IF NOT EXISTS batch_inputs_no_delete
+BEFORE DELETE ON batch_inputs
+BEGIN
+    SELECT RAISE(ABORT, 'batch inputs are immutable');
+END;
+
+CREATE TRIGGER IF NOT EXISTS prepared_batches_identity_immutable
+BEFORE UPDATE OF batch_code, formula_id ON prepared_batches
+BEGIN
+    SELECT RAISE(ABORT, 'prepared batch identity is immutable');
+END;
+
+CREATE TRIGGER IF NOT EXISTS inbound_lot_used_immutable
+BEFORE UPDATE OF lot_code, material_name, supplier, received_at ON inbound_lots
+WHEN EXISTS (SELECT 1 FROM batch_inputs WHERE inbound_lot_id = OLD.id)
+BEGIN
+    SELECT RAISE(ABORT, 'inbound lot is already in use and cannot be rewritten');
+END;
+
+CREATE TRIGGER IF NOT EXISTS prepared_batch_used_no_update
+BEFORE UPDATE OF batch_code, formula_id ON prepared_batches
+WHEN EXISTS (SELECT 1 FROM batch_inputs WHERE source_batch_id = OLD.id)
+BEGIN
+    SELECT RAISE(ABORT, 'prepared batch is already in use and cannot be rewritten');
+END;
+
+CREATE TRIGGER IF NOT EXISTS inbound_lot_used_no_delete
+BEFORE DELETE ON inbound_lots
+WHEN EXISTS (SELECT 1 FROM batch_inputs WHERE inbound_lot_id = OLD.id)
+BEGIN
+    SELECT RAISE(ABORT, 'inbound lot is already in use');
+END;
+
+CREATE TRIGGER IF NOT EXISTS prepared_batch_used_no_delete
+BEFORE DELETE ON prepared_batches
+WHEN EXISTS (SELECT 1 FROM batch_inputs WHERE source_batch_id = OLD.id)
+   OR EXISTS (SELECT 1 FROM cups WHERE prepared_batch_id = OLD.id)
+BEGIN
+    SELECT RAISE(ABORT, 'prepared batch is already in use');
+END;
+"""
+
+# DDL that references the ``prepared_batch_id`` column must run *after* the
+# ALTER TABLE statements on a pre-v3 database file, because ``CREATE TRIGGER``
+# resolves its column list immediately.
+SCHEMA_AFTER_MIGRATION = """
+CREATE TRIGGER IF NOT EXISTS cup_source_immutable
+BEFORE UPDATE OF prepared_batch_id ON cups
+BEGIN
+    SELECT RAISE(ABORT, 'cup source evidence is immutable');
+END;
+
+CREATE TRIGGER IF NOT EXISTS recall_scope_no_delete
+BEFORE DELETE ON recall_cups
+WHEN EXISTS (SELECT 1 FROM recalls WHERE id = OLD.recall_id)
+BEGIN
+    SELECT RAISE(ABORT, 'recall scope is an immutable audit snapshot');
+END;
+
+CREATE TRIGGER IF NOT EXISTS recall_contacts_no_delete
+BEFORE DELETE ON recall_contacts
+WHEN EXISTS (SELECT 1 FROM recalls WHERE id = OLD.recall_id)
+BEGIN
+    SELECT RAISE(ABORT, 'recall contacts are an immutable audit snapshot');
+END;
 """
 
 
@@ -353,8 +593,34 @@ def write_tx(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
         conn.commit()
 
 
+def _migrate_additive(conn: sqlite3.Connection) -> None:
+    """Add columns that ``CREATE TABLE IF NOT EXISTS`` cannot add to an
+    existing table.  All additions are nullable, so old rows keep working and
+    a cup from before the upgrade simply has no source evidence."""
+
+    table = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='cups'"
+    ).fetchone()
+    if table is None:
+        return
+    existing = {
+        row["name"] for row in conn.execute("PRAGMA table_info(cups)").fetchall()
+    }
+    additions = {
+        "prepared_batch_id": "TEXT",
+        "destroyed_at": "TEXT",
+        "destroyed_by": "TEXT",
+        "destroyed_recall_id": "TEXT",
+    }
+    for column, kind in additions.items():
+        if column not in existing:
+            conn.execute(f"ALTER TABLE cups ADD COLUMN {column} {kind}")
+
+
 def init_db(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA)
+    _migrate_additive(conn)
+    conn.executescript(SCHEMA_AFTER_MIGRATION)
     ts = now()
     custodian = os.environ.get("CUSTODIAN_TOKEN", DEFAULT_CUSTODIAN_TOKEN)
     host = os.environ.get("HOST_TOKEN", DEFAULT_HOST_TOKEN)
