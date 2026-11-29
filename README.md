@@ -147,6 +147,96 @@ by the same idempotent `CREATE TABLE IF NOT EXISTS` initialisation; every
 pre-existing trial flow keeps working unchanged (covered by
 `tests/test_collaboration.py::test_upgrade_from_v1_keeps_trial_flows`).
 
+## Honorarium settlement (offline bank payment lists)
+
+After rounds have ended, the custodian settles the agreed honoraria without
+any live banking integration: the service produces a fixed offline payment
+list, and the studio imports the bank's receipts when they arrive. All
+amounts are integer cents; every endpoint below is custodian-only.
+
+### The model
+
+* **Payee** (`payees`) — an independently numbered recipient with an
+  updatable account. Registration attributes every payable to an explicit
+  payee; nicknames are never used to infer identity across rounds, and a
+  round can map the same nickname to a different payee than another round.
+* **Payable** (`payables`) — one per participant who actually received a cup
+  (a `servings` row exists, even if the cup was later returned or never
+  scored). A participant whose cup was only prepared gets no payable. One
+  registration per round, one identical amount per payable in that round.
+  Attribution and amount are immutable (application checks plus DB
+  triggers), including against a direct database writer.
+* **Funding** (`fundings`) — a fixed amount plus the rounds it is allowed to
+  pay for (`funding_rounds`). Money is reported as available / held /
+  spent / released; held means an instruction is waiting for a receipt.
+* **Payment batch** (`payment_batches`) — a generated offline list. One
+  transfer instruction per payee (a payee's payables across the selected
+  rounds are merged). The bank file is frozen text containing only
+  `instruction_no | account | amount_cents`; re-downloads are byte-identical.
+* **Receipts** (`receipts`, `receipt_imports`) — imported in files, applied
+  all-or-nothing. A success receipt needs a globally unique bank serial and
+  turns holds into spend; an explicit failure releases the hold so the
+  payable can enter a new batch using the payee's current account.
+
+### Allocation: integral max-flow, never a greedy shortfall
+
+Generation loads every pending (unpaid, not-in-transit) payable of the
+selected rounds and the fundings whose allowed rounds intersect them, then
+solves a bipartite integral flow: source → funding (available capacity) →
+payable (when scope allows) → sink (payable amount). A feasible cover is
+therefore always found — spending the broad-scope funding first can never
+turn a feasible set into a reported shortfall — and one payable may be split
+over several fundings (the per-payable split is stored in
+`payable_funding_breakdowns`). If no cover exists, generation fails with
+`422 insufficient_funding` and nothing is occupied: no batch, no holds.
+
+### Receipt semantics
+
+* Waiting instructions keep holding their funding capacity and payables; a
+  timeout cannot trigger a re-payment (regeneration simply sees no pending
+  payable).
+* A receipt file is validated as a whole before anything is written: unknown
+  instruction, wrong batch, amount mismatch, success without a bank serial,
+  duplicated/conflicting serial, or a result contradicting an already
+  confirmed instruction rejects the whole file (`404`/`409`/`422`). Rejected
+  files are recorded in `receipt_imports` with `accepted=0`.
+* Resending an already-accepted file byte-for-byte replays the original
+  import with no side effects (`replayed: true`).
+* A failed old instruction is terminal: it can never settle a newer batch's
+  money. The released payable's new instruction snapshots the payee's
+  current account; the old instruction keeps its frozen account.
+* All state is in SQLite (WAL), so reconciliation continues across restarts.
+
+### Endpoints (custodian only)
+
+| endpoint | purpose |
+| --- | --- |
+| `POST /custodian/payees` `{display_name, account}` | register a payee (201) |
+| `GET /custodian/payees` | list payees |
+| `PUT /custodian/payees/{id}/account` `{account}` | update the receiving account |
+| `POST /custodian/fundings` `{label, amount_cents, allowed_round_ids, note?}` | register a funding |
+| `GET /custodian/fundings` | fundings with available/held/spent/released amounts |
+| `POST /custodian/rounds/{id}/payables` `{amount_cents, attributions:[{participant_id, payee_id}]}` | register the round's one honorarium schedule (201; 409 on repeat) |
+| `GET /custodian/rounds/{id}/payables` | the round's payables |
+| `GET /custodian/payables` | overall payable progress (pending/in-transit/settled) |
+| `POST /custodian/payment-batches` `{round_ids, note?}` | generate a batch (201) or `422 insufficient_funding` |
+| `GET /custodian/payment-batches[/{batch_no}]` | batches; detail shows each instruction's payables and the actual funding amounts they occupy |
+| `GET /custodian/payment-batches/{batch_no}/bank-file` | the frozen offline bank file (plain text, sha256 header) |
+| `POST /custodian/receipt-imports` `{receipts:[{batch_no, instruction_no, amount_cents, result, bank_serial?}]}` | apply one receipt file atomically |
+
+A self-driving demo with fictitious accounts — including one successful and
+one failed instruction in the same batch, an account update, a restart and
+the release-and-repay flow — starts its own service and asserts every
+guarantee:
+
+```bash
+python examples/demo_payout.py
+```
+
+The settlement schema is additive like the previous extensions: new tables
+only, created idempotently on startup, so existing databases keep working
+and the recorded `user_version` stays 2.
+
 ## Run
 
 ```bash
@@ -455,3 +545,13 @@ delivery, the blind host work list, swap-and-wait semantics, the
 delivery-vs-recall commit ordering race, return-gated destruction, multi-recall
 "destroy once" and selective lift, source-less cups as manual review only, the
 pre-v3 upgrade, and restart-resumed disposal.
+
+`tests/test_payout.py` covers the honorarium settlement path: explicit payee
+identity across rounds, the served-only payable rule (returned cups included,
+cup-only roster members excluded), once-per-round registration, immutability
+against direct DB writers, max-flow allocation including the broad-funding
+greedy trap and per-payable funding splits, all-or-nothing generation failure,
+frozen byte-identical bank files, partial receipt outcomes, whole-file receipt
+rejection, idempotent resends, contradiction and bank-serial conflicts,
+release-and-repay using the current account, restart persistence, and
+concurrent generation/import under real OS-thread SQLite locking.

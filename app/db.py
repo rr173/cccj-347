@@ -532,6 +532,339 @@ WHEN EXISTS (SELECT 1 FROM batch_inputs WHERE source_batch_id = OLD.id)
 BEGIN
     SELECT RAISE(ABORT, 'prepared batch is already in use');
 END;
+
+-- ---------------------------------------------------------------------------
+-- Honorarium settlement (additive only; the recorded user_version stays 2).
+--
+-- The custodian registers one agreed honorarium per ended round for every
+-- participant who actually received a cup (a ``servings`` row exists, even if
+-- the cup was later returned or never scored).  Each payable is attributed at
+-- registration time to an explicit, independently numbered *payee* -- nicknames
+-- are never used to infer identity across rounds.  Fundings have a fixed
+-- amount in integer cents and a set of rounds they are allowed to cover; a
+-- payment batch allocates the eligible payables across eligible fundings by
+-- max-flow, so a feasible cover is always found and one payable may be split
+-- over several fundings.  Receipts move held money to spent (success) or
+-- release it (explicit failure); a waiting instruction keeps holding its
+-- money and payables until a receipt arrives.
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS payees (
+    id              TEXT PRIMARY KEY,
+    payee_no        TEXT NOT NULL UNIQUE,
+    display_name    TEXT NOT NULL,
+    account         TEXT NOT NULL,
+    created_at      TEXT NOT NULL,
+    updated_at      TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS payable_registrations (
+    id              TEXT PRIMARY KEY,
+    round_id        TEXT NOT NULL UNIQUE REFERENCES rounds(id) ON DELETE RESTRICT,
+    amount_cents    INTEGER NOT NULL CHECK (amount_cents > 0),
+    note            TEXT,
+    created_by      TEXT NOT NULL,
+    created_at      TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS payables (
+    id              TEXT PRIMARY KEY,
+    registration_id TEXT NOT NULL REFERENCES payable_registrations(id) ON DELETE RESTRICT,
+    round_id        TEXT NOT NULL REFERENCES rounds(id) ON DELETE RESTRICT,
+    participant_id  TEXT NOT NULL REFERENCES participants(id) ON DELETE RESTRICT,
+    payee_id        TEXT NOT NULL REFERENCES payees(id) ON DELETE RESTRICT,
+    amount_cents    INTEGER NOT NULL CHECK (amount_cents > 0),
+    -- 'pending'   not attached to any instruction;
+    -- 'held'      attached to an instruction waiting for a receipt;
+    -- 'settled'  a success receipt confirmed the payable.
+    status          TEXT NOT NULL DEFAULT 'pending'
+                    CHECK (status IN ('pending', 'held', 'settled')),
+    created_at      TEXT NOT NULL,
+    UNIQUE (round_id, participant_id)
+);
+
+CREATE TRIGGER IF NOT EXISTS payables_identity_immutable
+BEFORE UPDATE OF registration_id, round_id, participant_id, payee_id, amount_cents ON payables
+BEGIN
+    SELECT RAISE(ABORT, 'payable attribution and amount are immutable');
+END;
+
+-- Only pending -> held -> settled / back to pending is ever legal; a settled
+-- payable can never reopen.
+CREATE TRIGGER IF NOT EXISTS payables_status_guard
+BEFORE UPDATE OF status ON payables
+WHEN NOT (
+    (OLD.status = 'pending' AND NEW.status = 'held')
+    OR (OLD.status = 'held' AND NEW.status IN ('settled', 'pending'))
+    OR (OLD.status = NEW.status)
+)
+BEGIN
+    SELECT RAISE(ABORT, 'invalid payable status transition');
+END;
+
+CREATE TRIGGER IF NOT EXISTS payables_no_delete
+BEFORE DELETE ON payables
+BEGIN
+    SELECT RAISE(ABORT, 'payables are an immutable audit record');
+END;
+
+CREATE TABLE IF NOT EXISTS fundings (
+    id              TEXT PRIMARY KEY,
+    funding_no      TEXT NOT NULL UNIQUE,
+    label           TEXT NOT NULL UNIQUE,
+    amount_cents    INTEGER NOT NULL CHECK (amount_cents > 0),
+    note            TEXT,
+    created_by      TEXT NOT NULL,
+    created_at      TEXT NOT NULL
+);
+
+CREATE TRIGGER IF NOT EXISTS fundings_identity_immutable
+BEFORE UPDATE OF funding_no, label, amount_cents ON fundings
+BEGIN
+    SELECT RAISE(ABORT, 'funding amount and identity are immutable');
+END;
+
+CREATE TRIGGER IF NOT EXISTS fundings_no_delete
+BEFORE DELETE ON fundings
+WHEN EXISTS (SELECT 1 FROM funding_occupations WHERE funding_id = OLD.id)
+BEGIN
+    SELECT RAISE(ABORT, 'funding with occupations cannot be deleted');
+END;
+
+-- Rounds a funding is allowed to pay for.
+CREATE TABLE IF NOT EXISTS funding_rounds (
+    funding_id      TEXT NOT NULL REFERENCES fundings(id) ON DELETE RESTRICT,
+    round_id        TEXT NOT NULL REFERENCES rounds(id) ON DELETE RESTRICT,
+    PRIMARY KEY (funding_id, round_id)
+);
+
+CREATE TABLE IF NOT EXISTS payment_batches (
+    id              TEXT PRIMARY KEY,
+    batch_no        TEXT NOT NULL UNIQUE,
+    note            TEXT,
+    created_by      TEXT NOT NULL,
+    created_at      TEXT NOT NULL,
+    -- The exact offline bank file, frozen at generation and returned byte for
+    -- byte on every re-download.  Contains only instruction id, account, cents.
+    bank_file       TEXT NOT NULL,
+    file_sha256     TEXT NOT NULL
+);
+
+CREATE TRIGGER IF NOT EXISTS payment_batches_immutable
+BEFORE UPDATE ON payment_batches
+BEGIN
+    SELECT RAISE(ABORT, 'payment batches are immutable once generated');
+END;
+
+CREATE TRIGGER IF NOT EXISTS payment_batches_no_delete
+BEFORE DELETE ON payment_batches
+BEGIN
+    SELECT RAISE(ABORT, 'payment batches are an immutable audit record');
+END;
+
+CREATE TABLE IF NOT EXISTS payment_instructions (
+    id              TEXT PRIMARY KEY,
+    instruction_no  TEXT NOT NULL UNIQUE,
+    batch_id        TEXT NOT NULL REFERENCES payment_batches(id) ON DELETE RESTRICT,
+    payee_id        TEXT NOT NULL REFERENCES payees(id) ON DELETE RESTRICT,
+    -- Snapshot of the payee's account at generation.  Later account updates
+    -- never rewrite this instruction.
+    account         TEXT NOT NULL,
+    amount_cents    INTEGER NOT NULL CHECK (amount_cents > 0),
+    -- 'waiting'  generated, no terminal receipt yet;
+    -- 'succeeded' a success receipt with a unique bank serial confirmed it;
+    -- 'failed'   an explicit failure receipt released all occupations.
+    status          TEXT NOT NULL DEFAULT 'waiting'
+                    CHECK (status IN ('waiting', 'succeeded', 'failed')),
+    created_at      TEXT NOT NULL,
+    UNIQUE (batch_id, payee_id)
+);
+
+CREATE TRIGGER IF NOT EXISTS payment_instructions_identity_immutable
+BEFORE UPDATE OF instruction_no, batch_id, payee_id, account, amount_cents
+ON payment_instructions
+BEGIN
+    SELECT RAISE(ABORT, 'instruction identity, account and amount are immutable');
+END;
+
+-- A waiting instruction can settle once, either way; a terminal instruction
+-- can never move (that is what makes a resend side-effect free and stops a
+-- failed old instruction from settling a new batch's money).
+CREATE TRIGGER IF NOT EXISTS payment_instructions_status_guard
+BEFORE UPDATE OF status ON payment_instructions
+WHEN NOT (
+    (OLD.status = 'waiting' AND NEW.status IN ('succeeded', 'failed'))
+    OR (OLD.status = NEW.status)
+)
+BEGIN
+    SELECT RAISE(ABORT, 'invalid instruction status transition');
+END;
+
+CREATE TRIGGER IF NOT EXISTS payment_instructions_no_delete
+BEFORE DELETE ON payment_instructions
+BEGIN
+    SELECT RAISE(ABORT, 'payment instructions are an immutable audit record');
+END;
+
+-- Which payables an instruction occupies.  A payable has at most one *open*
+-- linkage (partial unique index); settled and released linkages are all
+-- retained as history.  ``state`` follows the instruction's lifecycle:
+-- 'held' while waiting for a receipt, 'settled' on success, 'released' on an
+-- explicit failure that makes the payable eligible for a new batch.
+CREATE TABLE IF NOT EXISTS instruction_payables (
+    instruction_id  TEXT NOT NULL REFERENCES payment_instructions(id) ON DELETE RESTRICT,
+    payable_id      TEXT NOT NULL REFERENCES payables(id) ON DELETE RESTRICT,
+    amount_cents    INTEGER NOT NULL CHECK (amount_cents > 0),
+    state           TEXT NOT NULL DEFAULT 'held'
+                    CHECK (state IN ('held', 'settled', 'released')),
+    created_at      TEXT NOT NULL,
+    PRIMARY KEY (instruction_id, payable_id)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS one_open_linkage_per_payable
+    ON instruction_payables(payable_id) WHERE state = 'held';
+
+CREATE TRIGGER IF NOT EXISTS instruction_payables_identity_immutable
+BEFORE UPDATE OF instruction_id, payable_id, amount_cents ON instruction_payables
+BEGIN
+    SELECT RAISE(ABORT, 'instruction/payable linkage identity is immutable');
+END;
+
+CREATE TRIGGER IF NOT EXISTS instruction_payables_link_guard
+BEFORE UPDATE OF state ON instruction_payables
+WHEN NOT (
+    (OLD.state = 'held' AND NEW.state IN ('settled', 'released'))
+    OR (OLD.state = NEW.state)
+)
+BEGIN
+    SELECT RAISE(ABORT, 'invalid instruction/payable linkage transition');
+END;
+
+CREATE TRIGGER IF NOT EXISTS instruction_payables_no_delete
+BEFORE DELETE ON instruction_payables
+BEGIN
+    SELECT RAISE(ABORT, 'instruction/payable linkage is an immutable audit record');
+END;
+
+-- Per-payable share of each funding inside one instruction.  These rows are
+-- the audit answer to "which funding actually paid for this payable and how
+-- much"; their sum over fundings equals the payable amount, and their sum
+-- over a funding equals that funding's occupation of the instruction.
+CREATE TABLE IF NOT EXISTS payable_funding_breakdowns (
+    id              TEXT PRIMARY KEY,
+    instruction_id  TEXT NOT NULL REFERENCES payment_instructions(id) ON DELETE RESTRICT,
+    payable_id      TEXT NOT NULL REFERENCES payables(id) ON DELETE RESTRICT,
+    funding_id      TEXT NOT NULL REFERENCES fundings(id) ON DELETE RESTRICT,
+    amount_cents    INTEGER NOT NULL CHECK (amount_cents > 0),
+    created_at      TEXT NOT NULL,
+    UNIQUE (instruction_id, payable_id, funding_id)
+);
+
+CREATE TRIGGER IF NOT EXISTS payable_funding_breakdowns_immutable
+BEFORE UPDATE ON payable_funding_breakdowns
+BEGIN
+    SELECT RAISE(ABORT, 'payable/funding breakdown is immutable');
+END;
+
+CREATE TRIGGER IF NOT EXISTS payable_funding_breakdowns_no_delete
+BEFORE DELETE ON payable_funding_breakdowns
+BEGIN
+    SELECT RAISE(ABORT, 'payable/funding breakdown is an immutable audit record');
+END;
+
+-- How each instruction draws on each funding.  'held' occupations reserve the
+-- money while the instruction waits for a receipt; 'spent' is the confirmed
+-- outcome; 'released' hands the capacity back after an explicit failure.
+CREATE TABLE IF NOT EXISTS funding_occupations (
+    id              TEXT PRIMARY KEY,
+    funding_id      TEXT NOT NULL REFERENCES fundings(id) ON DELETE RESTRICT,
+    instruction_id  TEXT NOT NULL REFERENCES payment_instructions(id) ON DELETE RESTRICT,
+    amount_cents    INTEGER NOT NULL CHECK (amount_cents > 0),
+    state           TEXT NOT NULL DEFAULT 'held'
+                    CHECK (state IN ('held', 'spent', 'released')),
+    created_at      TEXT NOT NULL,
+    updated_at      TEXT NOT NULL,
+    UNIQUE (funding_id, instruction_id)
+);
+
+CREATE TRIGGER IF NOT EXISTS funding_occupations_identity_immutable
+BEFORE UPDATE OF funding_id, instruction_id ON funding_occupations
+BEGIN
+    SELECT RAISE(ABORT, 'occupation identity is immutable');
+END;
+
+CREATE TRIGGER IF NOT EXISTS funding_occupations_state_guard
+BEFORE UPDATE OF state ON funding_occupations
+WHEN NOT (
+    (OLD.state = 'held' AND NEW.state IN ('spent', 'released'))
+    OR (OLD.state = NEW.state)
+)
+BEGIN
+    SELECT RAISE(ABORT, 'invalid funding occupation transition');
+END;
+
+-- Defence in depth, even for a direct database writer: held + spent money can
+-- never exceed the funding's fixed amount.  Released money is free again.
+CREATE TRIGGER IF NOT EXISTS funding_occupations_capacity_check
+BEFORE INSERT ON funding_occupations
+WHEN (
+    SELECT COALESCE(SUM(amount_cents), 0) FROM funding_occupations
+    WHERE funding_id = NEW.funding_id AND state IN ('held', 'spent')
+) + NEW.amount_cents > (
+    SELECT amount_cents FROM fundings WHERE id = NEW.funding_id
+)
+BEGIN
+    SELECT RAISE(ABORT, 'funding capacity exceeded');
+END;
+
+CREATE TABLE IF NOT EXISTS receipt_imports (
+    id              TEXT PRIMARY KEY,
+    import_no       TEXT NOT NULL UNIQUE,
+    accepted        INTEGER NOT NULL CHECK (accepted IN (0, 1)),
+    content_sha256  TEXT NOT NULL,
+    receipt_count   INTEGER NOT NULL,
+    reject_reason   TEXT,
+    created_by      TEXT NOT NULL,
+    created_at      TEXT NOT NULL
+);
+
+CREATE TRIGGER IF NOT EXISTS receipt_imports_immutable
+BEFORE UPDATE ON receipt_imports
+BEGIN
+    SELECT RAISE(ABORT, 'receipt imports are an immutable audit record');
+END;
+
+CREATE TABLE IF NOT EXISTS receipts (
+    id              TEXT PRIMARY KEY,
+    import_id       TEXT NOT NULL REFERENCES receipt_imports(id) ON DELETE RESTRICT,
+    batch_id        TEXT NOT NULL REFERENCES payment_batches(id) ON DELETE RESTRICT,
+    instruction_id  TEXT NOT NULL REFERENCES payment_instructions(id) ON DELETE RESTRICT,
+    amount_cents    INTEGER NOT NULL CHECK (amount_cents > 0),
+    result          TEXT NOT NULL CHECK (result IN ('success', 'failure')),
+    -- Required and globally unique for success receipts; NULL for failures.
+    bank_serial     TEXT,
+    recorded_at     TEXT NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS success_bank_serial_unique
+    ON receipts(bank_serial) WHERE bank_serial IS NOT NULL;
+
+-- One terminal receipt per instruction, ever.  A resend is matched against the
+-- existing row; a contradictory result is rejected.
+CREATE UNIQUE INDEX IF NOT EXISTS one_receipt_per_instruction
+    ON receipts(instruction_id);
+
+CREATE TRIGGER IF NOT EXISTS receipts_immutable
+BEFORE UPDATE ON receipts
+BEGIN
+    SELECT RAISE(ABORT, 'receipts are an immutable audit record');
+END;
+
+CREATE TRIGGER IF NOT EXISTS receipts_no_delete
+BEFORE DELETE ON receipts
+BEGIN
+    SELECT RAISE(ABORT, 'receipts are an immutable audit record');
+END;
 """
 
 # DDL that references the ``prepared_batch_id`` column must run *after* the

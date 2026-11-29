@@ -182,3 +182,57 @@ class CupDestroy(StrictModel):
         if value is not None and value not in ("studio", "returned"):
             raise ValueError("location must be 'studio' or 'returned'")
         return value
+
+
+# -- honorarium settlement inputs (custodian only) --------------------------
+
+
+class PayeeCreate(StrictModel):
+    display_name: str = Field(min_length=1, max_length=120)
+    account: str = Field(min_length=1, max_length=120)
+
+
+class PayeeAccountUpdate(StrictModel):
+    account: str = Field(min_length=1, max_length=120)
+
+
+class FundingCreate(StrictModel):
+    label: str = Field(min_length=1, max_length=120)
+    amount_cents: int = Field(ge=1)
+    allowed_round_ids: list[str] = Field(min_length=1)
+    note: str | None = Field(default=None, max_length=500)
+
+
+class PayableAttribution(StrictModel):
+    participant_id: str = Field(min_length=1, max_length=64)
+    payee_id: str = Field(min_length=1, max_length=64)
+
+
+class RoundPayableRegistration(StrictModel):
+    amount_cents: int = Field(ge=1)
+    attributions: list[PayableAttribution] = Field(min_length=1)
+    note: str | None = Field(default=None, max_length=500)
+
+
+class PaymentBatchCreate(StrictModel):
+    round_ids: list[str] = Field(min_length=1)
+    note: str | None = Field(default=None, max_length=500)
+
+
+class ReceiptEntry(StrictModel):
+    batch_no: str = Field(min_length=1, max_length=64)
+    instruction_no: str = Field(min_length=1, max_length=64)
+    amount_cents: int = Field(ge=1)
+    result: str
+    bank_serial: str | None = Field(default=None, max_length=120)
+
+    @field_validator("result")
+    @classmethod
+    def _known_result(cls, value: str) -> str:
+        if value not in ("success", "failure"):
+            raise ValueError("result must be 'success' or 'failure'")
+        return value
+
+
+class ReceiptImportRequest(StrictModel):
+    receipts: list[ReceiptEntry] = Field(min_length=1)

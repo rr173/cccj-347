@@ -8,8 +8,10 @@ import sqlite3
 from contextlib import asynccontextmanager
 
 from fastapi import APIRouter, Depends, FastAPI, Request
+from fastapi.responses import PlainTextResponse
 
 from . import collaboration as collab_service
+from . import payout as payout_service
 from . import recall as recall_service
 from . import service
 from .auth import (
@@ -31,11 +33,17 @@ from .models import (
     DeliverRequest,
     ForbiddenPairs,
     FormulaCreate,
+    FundingCreate,
     InboundLotCreate,
     IntentRequest,
     ParticipantSets,
     PartnerCreate,
+    PayableAttribution,
+    PayeeAccountUpdate,
+    PayeeCreate,
+    PaymentBatchCreate,
     PreparedBatchCreate,
+    ReceiptImportRequest,
     RecallCreate,
     RecallLift,
     RecallSwapRequest,
@@ -43,6 +51,7 @@ from .models import (
     ReturnRequest,
     RevealRequest,
     RoundCreate,
+    RoundPayableRegistration,
     ScoreRequest,
 )
 
@@ -611,6 +620,151 @@ def withdraw(
     return _accept_and_deliver(
         request, conn, principal, collaboration_id, "withdraw", body.request_id
     )
+
+
+# ---------------------------------------------------------------------------
+# Custodian: honorarium settlement (payees, fundings, payables, batches)
+#
+# Every endpoint is custodian-only.  The bank file is the only artifact meant
+# to leave the studio and it contains just instruction id, account and cents.
+# ---------------------------------------------------------------------------
+
+
+@custodian_router.post("/payees", status_code=201)
+def create_payee(
+    body: PayeeCreate,
+    conn: sqlite3.Connection = Depends(get_db),
+    principal: Principal = Depends(require_custodian),
+) -> dict:
+    return payout_service.create_payee(conn, body.display_name, body.account, principal.label)
+
+
+@custodian_router.get("/payees")
+def list_payees(
+    conn: sqlite3.Connection = Depends(get_db),
+    _: Principal = Depends(require_custodian),
+) -> dict:
+    return {"payees": payout_service.list_payees(conn)}
+
+
+@custodian_router.put("/payees/{payee_id}/account")
+def update_payee_account(
+    payee_id: str,
+    body: PayeeAccountUpdate,
+    conn: sqlite3.Connection = Depends(get_db),
+    _: Principal = Depends(require_custodian),
+) -> dict:
+    return payout_service.update_payee_account(conn, payee_id, body.account)
+
+
+@custodian_router.post("/fundings", status_code=201)
+def create_funding(
+    body: FundingCreate,
+    conn: sqlite3.Connection = Depends(get_db),
+    principal: Principal = Depends(require_custodian),
+) -> dict:
+    return payout_service.create_funding(
+        conn, body.label, body.amount_cents, body.allowed_round_ids, body.note, principal.label
+    )
+
+
+@custodian_router.get("/fundings")
+def list_fundings(
+    conn: sqlite3.Connection = Depends(get_db),
+    _: Principal = Depends(require_custodian),
+) -> dict:
+    return {"fundings": payout_service.list_fundings(conn)}
+
+
+@custodian_router.post("/rounds/{round_id}/payables", status_code=201)
+def register_round_payables(
+    round_id: str,
+    body: RoundPayableRegistration,
+    conn: sqlite3.Connection = Depends(get_db),
+    principal: Principal = Depends(require_custodian),
+) -> dict:
+    attributions = [a.model_dump() for a in body.attributions]
+    return payout_service.register_round_payables(
+        conn, round_id, body.amount_cents, attributions, body.note, principal.label
+    )
+
+
+@custodian_router.get("/rounds/{round_id}/payables")
+def list_round_payables(
+    round_id: str,
+    conn: sqlite3.Connection = Depends(get_db),
+    _: Principal = Depends(require_custodian),
+) -> dict:
+    return {"payables": payout_service.list_payables(conn, round_id)}
+
+
+@custodian_router.get("/payables")
+def payable_progress(
+    conn: sqlite3.Connection = Depends(get_db),
+    _: Principal = Depends(require_custodian),
+) -> dict:
+    return payout_service.payable_progress(conn)
+
+
+@custodian_router.post("/payment-batches", status_code=201)
+def create_payment_batch(
+    body: PaymentBatchCreate,
+    conn: sqlite3.Connection = Depends(get_db),
+    principal: Principal = Depends(require_custodian),
+) -> dict:
+    return payout_service.generate_payment_batch(
+        conn, body.round_ids, body.note, principal.label
+    )
+
+
+@custodian_router.get("/payment-batches")
+def list_payment_batches(
+    conn: sqlite3.Connection = Depends(get_db),
+    _: Principal = Depends(require_custodian),
+) -> dict:
+    return {"payment_batches": payout_service.list_batches(conn)}
+
+
+@custodian_router.get("/payment-batches/{batch_no}")
+def get_payment_batch(
+    batch_no: str,
+    conn: sqlite3.Connection = Depends(get_db),
+    _: Principal = Depends(require_custodian),
+) -> dict:
+    return payout_service.get_batch(conn, batch_no)
+
+
+@custodian_router.get("/payment-batches/{batch_no}/bank-file", response_class=PlainTextResponse)
+def download_bank_file(
+    batch_no: str,
+    conn: sqlite3.Connection = Depends(get_db),
+    _: Principal = Depends(require_custodian),
+) -> PlainTextResponse:
+    content, file_sha = payout_service.get_bank_file(conn, batch_no)
+    return PlainTextResponse(
+        content,
+        headers={
+            "Content-Type": "text/plain; charset=utf-8",
+            "X-Content-SHA256": file_sha,
+            "Content-Disposition": f'attachment; filename="{batch_no}.bank.txt"',
+        },
+    )
+
+
+@custodian_router.post("/receipt-imports", status_code=201)
+def import_receipts(
+    body: ReceiptImportRequest,
+    conn: sqlite3.Connection = Depends(get_db),
+    principal: Principal = Depends(require_custodian),
+) -> dict:
+    entries = [e.model_dump() for e in body.receipts]
+    try:
+        return payout_service.import_receipts(conn, entries, principal.label)
+    except ApiError as exc:
+        # Keep the rejected file on record (audit trail) before surfacing the
+        # rejection; this never changes the all-or-nothing money semantics.
+        payout_service.record_rejected_import(conn, entries, exc.code, principal.label)
+        raise
 
 
 # ---------------------------------------------------------------------------
